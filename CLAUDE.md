@@ -398,6 +398,49 @@ Each milestone ends with tests passing and something demoable.
 - [ ] Launch posts: r/AWSCertifications, r/aws, LinkedIn, dev.to write-up
 - **Demo:** a stranger can install from the README without help.
 
+### v0.2 plan
+
+Every rule in sections 3 and 14 still applies unchanged: never git push, never apply to real AWS without approval in that moment, stop never delete.
+
+**Scope:** (1) leaked-key activity report via CloudTrail, (2) Slack alerts, (3) one-click CloudFormation install.
+**Out of scope:** Azure or other clouds, automatic deletion or cleanup, SaaS or telemetry.
+**Build order:** activity report, then Slack, then CloudFormation.
+
+**Feature 1: leaked-key activity report**
+- After the kill switch handles a key, look up what that key did with CloudTrail `LookupEvents` (lookup attribute `AccessKeyId`) in every enabled region, and send a delayed follow-up alert. Events can take 5–15 min to appear, so the report runs later. The immediate kill switch alert stays as it is.
+- Proposed delay: a one-time EventBridge Scheduler schedule (`at(...)`, deletes itself after it runs) invoking a new `report` Lambda.
+- Message: grouped by region and event name, high-risk actions first (`RunInstances`, `CreateUser`, `CreateAccessKey`, `AttachUserPolicy`, `PutBucketPolicy` and similar), capped length (`notify.fit_message`), key IDs masked to the last 4.
+- Store the report in the DynamoDB action log.
+- `LookupEvents` needs Resource `"*"`, so the CI IAM guard gets a narrow, documented allowlist of read-only actions AWS requires on `"*"`.
+- `LookupEvents` is limited to 2 requests/s per account per region: backoff plus a time budget.
+- GuardDuty sample findings stay alert-only, with no report.
+
+**Feature 2: Slack**
+- Incoming webhook in SSM SecureString `/cloudtripwire/slack_webhook_url`, Slack sender in `notify.py`, config switch (lift the current Slack rejection).
+- Same safeguards as Telegram: trim values, skip `REPLACE_ME`, scrubbed error logging, a failing channel never blocks the others.
+
+**Feature 3: one-click CloudFormation install**
+- `cloudformation/cloudtripwire.yaml` matching the Terraform module, including the report Lambda.
+- A small us-east-1 forwarder template (or StackSet; open decision).
+- Code zips and templates in a public S3 bucket, uploaded by `release.yml` on tag.
+- Parameters for region, email and modes; secrets stay in user-created SSM params.
+- `cfn-lint` in CI; add the template to the IAM guard's files.
+
+**Open decisions**
+1. Report delay mechanism: EventBridge Scheduler vs Step Functions.
+2. CloudFormation: two stacks vs StackSet.
+3. Report lookback window: last 24 h vs since key creation (max 90 days, the `LookupEvents` limit).
+
+### M4 — v0.2 (7 sessions)
+- [ ] Session 1: v0.2 plan + Feature 1 design (2026-11-22)
+- [ ] Session 2: build Feature 1 + tests + IAM guard allowlist
+- [ ] Session 3: Feature 1 Terraform + approved apply + live canary test + cleanup
+- [ ] Session 4: Slack
+- [ ] Session 5: CloudFormation main template + cfn-lint
+- [ ] Session 6: us-east-1 forwarder + S3 hosting + `release.yml`
+- [ ] Session 7: one-click install test, teardown check, README and docs, tag `v0.2.0`
+- **Demo:** simulated leaked key → immediate alert, then the activity report about 20 min later; Slack receives both; a fresh account installs from the one-click link.
+
 ### Out of scope for v1
 Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account scanning, Price List API, auto-remediation of GuardDuty findings beyond the kill switch. Candidates for v2 (Azure is the natural first expansion).
 
@@ -431,9 +474,9 @@ Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account 
 
 ## 15. Status
 
-- **Current milestone:** M3 (launch). M1 complete 2026-10-24, M2 complete 2026-11-20 (Slack moved to v0.2). M3 done: docs, README, `release.yml`; `v0.1.0` tagged and released by the maintainer (release published 2026-11-20 04:32Z, assets `cloudtripwire-lambda-v0.1.0.zip` + `SHA256SUMS`). Left: force-push the rewritten history (below), fresh install test, launch posts.
+- **Current milestone:** M4 (v0.2), session 1 of 7: plan written (section 12, "v0.2 plan"), Feature 1 design proposed, no feature code yet. M3 carry-over still open: force-push the rewritten history (below), fresh install test, launch posts. M1 complete 2026-10-24, M2 complete 2026-11-20 (Slack moved to v0.2). M3 done: docs, README, `release.yml`; `v0.1.0` tagged and released by the maintainer (release published 2026-11-20 04:32Z, assets `cloudtripwire-lambda-v0.1.0.zip` + `SHA256SUMS`).
 - **History rewritten 2026-11-20** (`git filter-repo --replace-text`) to replace the test account ID with `****4522****` in every commit (it had been public since 2026-10-23). 58 commits kept, current files unchanged, no object contains the ID. Every commit from `bd168c7` (2026-10-23) on has a new SHA; SHAs quoted in this file were remapped. `v0.1.0` moved from `e6856b8` to the rewritten commit (differs only by the mask in `CLAUDE.md` and `scripts/seed_zombies.py`). Backup bundle of the old history: in the session scratchpad, not in the repo. **Publishing it is the maintainer's step:** `git push --force-with-lease origin main` and `git push --force origin v0.1.0`. GitHub can keep old commits reachable by SHA until it garbage-collects; a full purge needs a GitHub Support request.
-- **Last session:** 2026-11-19/20. Kill switch built (parser, handler, Terraform), deployed and demoed; forwarding proven; user guardrails, ADR 0001; notify timeout 15 s; launch docs + README + release workflow.
+- **Last session:** 2026-11-22. v0.2 plan + M4 checklist added to this file; Feature 1 (activity report) design proposed in chat, awaiting the maintainer's answers on the open decisions. Previous: 2026-11-19/20. Kill switch built (parser, handler, Terraform), deployed and demoed; forwarding proven; user guardrails, ADR 0001; notify timeout 15 s; launch docs + README + release workflow.
 - **Deployed (test account, ca-central-1 + us-east-1 forward rules):** all three Lambdas run `main` as of `1e97046` (`CodeSha256` `zNVQrHlx...`, applied 2026-11-20); `mode` and `killswitch_mode` are `enforce`.
 - **Next steps:**
   1. The maintainer force-pushes the rewritten `main` and `v0.1.0` (see History rewritten), then checks CI is green. First runs of: module validated via `examples/basic` only (it can't validate standalone, it needs the `aws.us_east_1` alias), `release.yml` (runs on tags only), new `test_check_iam` test.
@@ -441,6 +484,7 @@ Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account 
   3. ~~Demo GIF~~ Replaced by two real alert screenshots under "What it looks like" (`9a953c9`). The digest screenshot shows the old sweep mode line ("Mode: observe (nothing was changed)"), from before `11a657f`; fine since it's captioned as the first test deploy.
   4. ~~Tag `v0.1.0`~~ Done by the maintainer; release published 2026-11-20 with the zip + `SHA256SUMS`. After the tag force-push, check the release still shows the assets and the README's `?ref=v0.1.0` resolves.
   5. M3 demo: install from the README alone in a fresh account. Then launch posts.
+  6. M4 session 2: settle the three open decisions, then build Feature 1 + tests + IAM guard allowlist. Before coding, confirm in AWS docs and save fixtures: the `LookupEvents` attribute key string (`AccessKeyId`), whether Scheduler `Target.RoleArn` is required, the error for a duplicate schedule name, and that global (IAM/STS) events show in us-east-1 event history.
 - **Test account:** on the AWS **Free plan** (until 2027-02-10), so GuardDuty can't be enabled. No seed or canary resources left: the canary key, user `tripwire-canary` and `i-04c5959ed7b6e0b41` were removed by the maintainer on 2026-11-20.
 - **Known gaps:**
   - RDS stop path (`rds:StopDBInstance`, `rds:AddTagsToResource` with the IAM conditions) tested in moto only; a live test needs a db.t3.micro (costs money; approval).
@@ -493,5 +537,5 @@ Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account 
   - `get_client` cache lives for the warm Lambda container (not one invocation); tests call `get_client.cache_clear()`.
   - CI (`ci.yml`) first went green on GitHub at run #3 (commit `82c0ced`). Pins (checked 2026-10-23): checkout v7.0.1, setup-python v7.0.0 (skipped v7.1.0, released the day before), setup-terraform v4.0.1, gitleaks 8.30.1 binary with SHA-256 verified in the job. Terraform job tests 1.5.x (the floor in `versions.tf`) and latest 1.x.
   - `scripts/check_iam.py` is stricter than section 10's grep: it rejects any `*` in an action (e.g. `ec2:Describe*` too), Delete/Terminate/Release (case-insensitive), and fails if a file has no actions (parser miss). Reads HCL `actions`/`not_actions` and JSON/jsonencode `Action`/`NotAction`. Add `cloudformation/cloudtripwire.yaml` to its args when that exists.
-- **Open decisions:** none. (2026-11-19: v0.1.0 is Terraform-only; CloudFormation one-click and Slack move to v0.2.)
+- **Open decisions (v0.2):** (1) report delay mechanism: EventBridge Scheduler vs Step Functions; (2) CloudFormation: two stacks vs StackSet; (3) report lookback: last 24 h vs since key creation (max 90 days). (Closed 2026-11-19: v0.1.0 is Terraform-only; CloudFormation one-click and Slack move to v0.2.)
 - **Blockers:** none
