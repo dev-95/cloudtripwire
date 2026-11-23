@@ -1,0 +1,100 @@
+{
+  "_comment": "LookupEvents responses per region and page, shape from https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupEvents.html (checked 2026-11-22). Fake key IDs, documentation IPs (203.0.113.0/24). IAM/STS events are global and show in us-east-1 Event history. CloudTrailEvent is the raw record as a JSON string.",
+  "us-east-1": [
+    {
+      "Events": [
+        {
+          "EventId": "11111111-1111-1111-1111-111111111111",
+          "EventName": "GetCallerIdentity",
+          "ReadOnly": "true",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:40:00Z",
+          "EventSource": "sts.amazonaws.com",
+          "Username": "bob",
+          "Resources": [],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"sts.amazonaws.com\",\"eventName\":\"GetCallerIdentity\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.7\"}"
+        },
+        {
+          "EventId": "22222222-2222-2222-2222-222222222222",
+          "EventName": "CreateUser",
+          "ReadOnly": "false",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:41:00Z",
+          "EventSource": "iam.amazonaws.com",
+          "Username": "bob",
+          "Resources": [{"ResourceType": "AWS::IAM::User", "ResourceName": "backdoor"}],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"iam.amazonaws.com\",\"eventName\":\"CreateUser\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.7\",\"errorCode\":\"AccessDenied\",\"errorMessage\":\"User: arn:aws:iam::123456789012:user/bob is not authorized to perform: iam:CreateUser\"}"
+        }
+      ],
+      "NextToken": "page-2"
+    },
+    {
+      "Events": [
+        {
+          "EventId": "33333333-3333-3333-3333-333333333333",
+          "EventName": "CreateAccessKey",
+          "ReadOnly": "false",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:42:00Z",
+          "EventSource": "iam.amazonaws.com",
+          "Username": "bob",
+          "Resources": [
+            {"ResourceType": "AWS::IAM::AccessKey", "ResourceName": "AKIAEXAMPLE0000NEWK"},
+            {"ResourceType": "AWS::IAM::User", "ResourceName": "bob"}
+          ],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"iam.amazonaws.com\",\"eventName\":\"CreateAccessKey\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.7\"}"
+        },
+        {
+          "EventId": "44444444-4444-4444-4444-444444444444",
+          "EventName": "DescribeInstances",
+          "ReadOnly": "true",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:43:00Z",
+          "EventSource": "ec2.amazonaws.com",
+          "Username": "bob",
+          "Resources": [],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"ec2.amazonaws.com\",\"eventName\":\"DescribeInstances\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.7\"}"
+        },
+        {
+          "EventId": "55555555-5555-5555-5555-555555555555",
+          "EventName": "DescribeInstances",
+          "ReadOnly": "true",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:44:00Z",
+          "EventSource": "ec2.amazonaws.com",
+          "Username": "bob",
+          "Resources": [],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"ec2.amazonaws.com\",\"eventName\":\"DescribeInstances\",\"awsRegion\":\"us-east-1\",\"sourceIPAddress\":\"203.0.113.7\"}"
+        }
+      ]
+    }
+  ],
+  "eu-west-1": [
+    {
+      "Events": [
+        {
+          "EventId": "66666666-6666-6666-6666-666666666666",
+          "EventName": "RunInstances",
+          "ReadOnly": "false",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:45:00Z",
+          "EventSource": "ec2.amazonaws.com",
+          "Username": "bob",
+          "Resources": [],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"ec2.amazonaws.com\",\"eventName\":\"RunInstances\",\"awsRegion\":\"eu-west-1\",\"sourceIPAddress\":\"203.0.113.9\",\"errorCode\":\"Client.UnauthorizedOperation\"}"
+        },
+        {
+          "EventId": "77777777-7777-7777-7777-777777777777",
+          "EventName": "RunInstances",
+          "ReadOnly": "false",
+          "AccessKeyId": "AKIAEXAMPLE0000TEST",
+          "EventTime": "2026-11-22T11:46:00Z",
+          "EventSource": "ec2.amazonaws.com",
+          "Username": "bob",
+          "Resources": [],
+          "CloudTrailEvent": "{\"eventVersion\":\"1.08\",\"eventSource\":\"ec2.amazonaws.com\",\"eventName\":\"RunInstances\",\"awsRegion\":\"eu-west-1\",\"sourceIPAddress\":\"203.0.113.9\",\"errorCode\":\"Client.UnauthorizedOperation\"}"
+        }
+      ]
+    }
+  ]
+}
