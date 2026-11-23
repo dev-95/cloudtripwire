@@ -394,7 +394,7 @@ Each milestone ends with tests passing and something demoable.
 - [ ] ~~CloudFormation template mirroring the module~~ moved to v0.2 (decided 2026-11-19: v0.1.0 is Terraform-only)
 - [x] `docs/` complete: architecture, permissions, detectors, ttl, killswitch, ADRs 0001 + 0002 (2026-11-20)
 - [x] README: pitch, 2-minute install, config table, safety, cost, testing, FAQ, uninstall, lessons learned (2026-11-20). Alert screenshots (`docs/images/`) replace the demo GIF (2026-11-20).
-- [ ] Release workflow + `v0.1.0` tag (workflow written 2026-11-20; tag not created)
+- [x] Release workflow + `v0.1.0` tag (workflow written 2026-11-20; tagged and released by the maintainer 2026-11-20)
 - [ ] Launch posts: r/AWSCertifications, r/aws, LinkedIn, dev.to write-up
 - **Demo:** a stranger can install from the README without help.
 
@@ -408,10 +408,13 @@ Every rule in sections 3 and 14 still applies unchanged: never git push, never a
 
 **Feature 1: leaked-key activity report**
 - After the kill switch handles a key, look up what that key did with CloudTrail `LookupEvents` (lookup attribute `AccessKeyId`) in every enabled region, and send a delayed follow-up alert. Events can take 5–15 min to appear, so the report runs later. The immediate kill switch alert stays as it is.
-- Proposed delay: a one-time EventBridge Scheduler schedule (`at(...)`, deletes itself after it runs) invoking a new `report` Lambda.
+- Delay (decided 2026-11-22): a one-time EventBridge Scheduler schedule (`at(...)`, `ActionAfterCompletion=DELETE`, so AWS removes it after it runs) invoking a new `report` Lambda, `REPORT_DELAY_MINUTES` later (default 20).
+- Lookback (decided 2026-11-22): `REPORT_LOOKBACK_HOURS`, default 24, validated 1..2160 (90 days, the `LookupEvents` limit).
+- ASIA (temporary) keys are included in the report (decided 2026-11-22); the kill switch still can't deactivate them.
+- IAM (approved 2026-11-22): the kill switch role gets `scheduler:CreateSchedule` on `schedule/cloudtripwire/cloudtripwire-report-*` and `iam:PassRole` on the Scheduler role ARN only, with `iam:PassedToService = scheduler.amazonaws.com`. New `report` role (`cloudtrail:LookupEvents` + `ec2:DescribeRegions` on `*`, `dynamodb:PutItem`, SSM, SNS, own logs) and `scheduler` role (`lambda:InvokeFunction` on the report Lambda only).
 - Message: grouped by region and event name, high-risk actions first (`RunInstances`, `CreateUser`, `CreateAccessKey`, `AttachUserPolicy`, `PutBucketPolicy` and similar), capped length (`notify.fit_message`), key IDs masked to the last 4.
 - Store the report in the DynamoDB action log.
-- `LookupEvents` needs Resource `"*"`, so the CI IAM guard gets a narrow, documented allowlist of read-only actions AWS requires on `"*"`.
+- `LookupEvents` needs Resource `"*"`, so the CI IAM guard checks resources too: any statement on `"*"` may only use actions in `RESOURCE_STAR_ALLOWLIST` (read-only actions AWS requires on `"*"`, each commented with why; approved 2026-11-22).
 - `LookupEvents` is limited to 2 requests/s per account per region: backoff plus a time budget.
 - GuardDuty sample findings stay alert-only, with no report.
 
@@ -427,14 +430,12 @@ Every rule in sections 3 and 14 still applies unchanged: never git push, never a
 - `cfn-lint` in CI; add the template to the IAM guard's files.
 
 **Open decisions**
-1. Report delay mechanism: EventBridge Scheduler vs Step Functions.
-2. CloudFormation: two stacks vs StackSet.
-3. Report lookback window: last 24 h vs since key creation (max 90 days, the `LookupEvents` limit).
+1. CloudFormation: two stacks vs StackSet (decide in session 5).
 
 ### M4 — v0.2 (7 sessions)
-- [ ] Session 1: v0.2 plan + Feature 1 design (2026-11-22)
+- [x] Session 1: v0.2 plan + Feature 1 design (2026-11-22)
 - [ ] Session 2: build Feature 1 + tests + IAM guard allowlist
-- [ ] Session 3: Feature 1 Terraform + approved apply + live canary test + cleanup
+- [ ] Session 3: Feature 1 Terraform + approved apply + live canary test + cleanup. Test plan: the canary key makes a few calls that will be denied, in two regions plus IAM; the report must list them under their error code.
 - [ ] Session 4: Slack
 - [ ] Session 5: CloudFormation main template + cfn-lint
 - [ ] Session 6: us-east-1 forwarder + S3 hosting + `release.yml`
@@ -442,7 +443,7 @@ Every rule in sections 3 and 14 still applies unchanged: never git push, never a
 - **Demo:** simulated leaked key → immediate alert, then the activity report about 20 min later; Slack receives both; a fresh account installs from the one-click link.
 
 ### Out of scope for v1
-Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account scanning, Price List API, auto-remediation of GuardDuty findings beyond the kill switch. Candidates for v2 (Azure is the natural first expansion).
+Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account scanning, Price List API, auto-remediation of GuardDuty findings beyond the kill switch. Azure and other clouds are deliberately out of scope.
 
 ---
 
@@ -537,5 +538,5 @@ Deleting resources, Azure/GCP, a web dashboard, AWS Organizations multi-account 
   - `get_client` cache lives for the warm Lambda container (not one invocation); tests call `get_client.cache_clear()`.
   - CI (`ci.yml`) first went green on GitHub at run #3 (commit `82c0ced`). Pins (checked 2026-10-23): checkout v7.0.1, setup-python v7.0.0 (skipped v7.1.0, released the day before), setup-terraform v4.0.1, gitleaks 8.30.1 binary with SHA-256 verified in the job. Terraform job tests 1.5.x (the floor in `versions.tf`) and latest 1.x.
   - `scripts/check_iam.py` is stricter than section 10's grep: it rejects any `*` in an action (e.g. `ec2:Describe*` too), Delete/Terminate/Release (case-insensitive), and fails if a file has no actions (parser miss). Reads HCL `actions`/`not_actions` and JSON/jsonencode `Action`/`NotAction`. Add `cloudformation/cloudtripwire.yaml` to its args when that exists.
-- **Open decisions (v0.2):** (1) report delay mechanism: EventBridge Scheduler vs Step Functions; (2) CloudFormation: two stacks vs StackSet; (3) report lookback: last 24 h vs since key creation (max 90 days). (Closed 2026-11-19: v0.1.0 is Terraform-only; CloudFormation one-click and Slack move to v0.2.)
+- **Open decisions (v0.2):** CloudFormation two stacks vs StackSet (session 5). Closed 2026-11-22 (details in section 12, v0.2 plan): report delay = EventBridge Scheduler one-time `at(...)` + `ActionAfterCompletion=DELETE`, `REPORT_DELAY_MINUTES` default 20; lookback = `REPORT_LOOKBACK_HOURS` default 24, 1..2160; ASIA keys included in the report; kill switch/report/scheduler IAM additions approved as designed; `check_iam.py` resource `"*"` check + `RESOURCE_STAR_ALLOWLIST` approved. Closed 2026-11-19: v0.1.0 is Terraform-only; CloudFormation one-click and Slack move to v0.2.
 - **Blockers:** none
