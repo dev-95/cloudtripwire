@@ -55,7 +55,14 @@ def expected(token: str | None = None) -> dict:
 
 def stubbed(region: str, responses: list[dict | str]) -> tuple:
     """A real cloudtrail client whose calls return `responses` in order (str = error code)."""
-    client = boto3.client("cloudtrail", region_name=region)
+    # Fake credentials: without them botocore searches for some (incl. the instance
+    # metadata service), which costs ~2 s per test.
+    client = boto3.client(
+        "cloudtrail",
+        region_name=region,
+        aws_access_key_id="testing",
+        aws_secret_access_key="testing",
+    )
     stub = Stubber(client)
     token = None
     for r in responses:
