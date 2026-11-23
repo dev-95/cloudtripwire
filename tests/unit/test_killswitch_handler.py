@@ -353,3 +353,106 @@ def test_no_full_key_or_secret_in_logs_or_messages(ks, monkeypatch, caplog):
     for secret in (ks.key, ks.secret, "AKIAEXAMPLE0000TEST"):
         assert secret not in text
     assert f"****{ks.key[-4:]}" in text
+
+
+# --- activity report schedule -------------------------------------------------
+
+REPORT_ARN = "arn:aws:lambda:us-east-1:123456789012:function:cloudtripwire-report"
+SCHEDULER_ROLE = "arn:aws:iam::123456789012:role/cloudtripwire-scheduler"
+
+
+@pytest.fixture
+def sched(ks, monkeypatch):
+    """Kill switch with the report configured, as Terraform will set it up."""
+    monkeypatch.setenv("REPORT_FUNCTION_ARN", REPORT_ARN)
+    monkeypatch.setenv("SCHEDULER_ROLE_ARN", SCHEDULER_ROLE)
+    client("scheduler", REGION).create_schedule_group(Name=handler.REPORT_SCHEDULE_GROUP)
+    return ks
+
+
+def schedules() -> list[dict]:
+    s = client("scheduler", REGION)
+    names = [x["Name"] for x in s.list_schedules(GroupName="cloudtripwire")["Schedules"]]
+    return [s.get_schedule(GroupName="cloudtripwire", Name=n) for n in names]
+
+
+def test_report_is_scheduled_once_to_run_later_and_delete_itself(sched):
+    summary = handler.handler(health_event(sched.key), None)
+
+    assert summary["deactivated"] == 1 and summary["report_scheduled"] == 1
+    [s] = schedules()
+    at = sched.clock.now + timedelta(minutes=20)
+    assert s["Name"] == handler.report_schedule_name(sched.key)
+    assert s["Name"].startswith("cloudtripwire-report-") and sched.key not in s["Name"]
+    assert s["ScheduleExpression"] == f"at({at:%Y-%m-%dT%H:%M:%S})"
+    assert s["ScheduleExpressionTimezone"] == "UTC"
+    assert s["ActionAfterCompletion"] == "DELETE"
+    assert s["FlexibleTimeWindow"] == {"Mode": "OFF"}
+    assert s["Target"]["Arn"] == REPORT_ARN and s["Target"]["RoleArn"] == SCHEDULER_ROLE
+    request = json.loads(s["Target"]["Input"])
+    assert request["key_id"] == sched.key and request["user"] == "bob"  # looked up from IAM
+    assert request["trigger"] == "health: AWS_RISK_CREDENTIALS_EXPOSED"
+    assert "Activity report (what the key did, from CloudTrail) in about 20 min." in sched.sent[0]
+
+
+def test_report_delay_is_configurable(sched, monkeypatch):
+    monkeypatch.setenv("REPORT_DELAY_MINUTES", "45")
+    handler.handler(health_event(sched.key), None)
+    at = sched.clock.now + timedelta(minutes=45)
+    assert schedules()[0]["ScheduleExpression"] == f"at({at:%Y-%m-%dT%H:%M:%S})"
+
+
+def test_observe_mode_still_schedules_the_read_only_report(sched, monkeypatch):
+    monkeypatch.setenv("KILLSWITCH_MODE", "observe")
+    summary = handler.handler(health_event(sched.key), None)
+    assert summary["would_deactivate"] == 1 and summary["report_scheduled"] == 1
+    assert sched.calls == []  # still no mutating call on IAM/EC2
+    assert len(schedules()) == 1
+
+
+def test_repeated_event_does_not_schedule_a_second_report(sched):
+    handler.handler(health_event(sched.key), None)
+    summary = handler.handler(health_event(sched.key), None)
+    assert summary["failed"] == 0 and summary["report_scheduled"] == 1
+    assert len(schedules()) == 1
+    assert "Activity report: already scheduled for this key." in sched.sent[1]
+
+
+def test_schedule_failure_does_not_block_the_other_steps(sched, monkeypatch):
+    monkeypatch.setattr(client("scheduler", REGION), "create_schedule", fail)
+    iid, launched = launch()
+    sched.clock.now = launched + timedelta(minutes=5)
+
+    summary = handler.handler(health_event(sched.key), None)
+
+    assert key_status(sched.key) == "Inactive"
+    assert summary["stopped"] == 1 and summary["failed"] == 1
+    assert "Couldn't schedule the activity report" in sched.sent[0]
+    assert "(AccessDenied)" in sched.sent[0]
+
+
+def test_temporary_keys_get_a_report_too(sched):
+    summary = handler.handler(load("guardduty_exfiltration.json"), None)
+    assert summary["not_deactivatable"] == 1 and summary["report_scheduled"] == 1
+    request = json.loads(schedules()[0]["Target"]["Input"])
+    assert request["key_id"].startswith("ASIA")
+    assert request["user"] == "example-instance-role"
+
+
+@pytest.mark.parametrize("fixture", ["guardduty_crypto.json", "guardduty_sample.json"])
+def test_no_report_without_a_real_key(sched, fixture):
+    handler.handler(load(fixture), None)
+    assert schedules() == []
+
+
+def test_not_configured_means_no_schedule(ks):
+    client("scheduler", REGION).create_schedule_group(Name=handler.REPORT_SCHEDULE_GROUP)
+    summary = handler.handler(health_event(ks.key), None)
+    assert summary["report_scheduled"] == 0 and summary["failed"] == 0
+    assert schedules() == []
+
+
+def test_schedule_never_logs_the_full_key(sched, caplog):
+    with caplog.at_level(logging.INFO):
+        handler.handler(health_event(sched.key), None)
+    assert sched.key not in caplog.text + "\n".join(sched.sent)

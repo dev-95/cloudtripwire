@@ -5,14 +5,18 @@ Triggered by an AWS Health exposed-credentials event or a GuardDuty finding
 1. Deactivate the access key (set Inactive, never deleted).
 2. In every enabled region, stop instances launched in the last
    killswitch_lookback_minutes and tag them tripwire:quarantined=true.
-3. Send one alert with what was done, what failed, and the manual next steps.
-killswitch_mode = observe reports what would happen and changes nothing.
+3. Schedule the CloudTrail activity report (tripwire.report) to run later.
+4. Send one alert with what was done, what failed, and the manual next steps.
+killswitch_mode = observe reports what would happen and changes nothing (the report,
+which only reads CloudTrail, is still scheduled).
 
-The full key ID is only sent to IAM and written to the DynamoDB action log (so the undo
-command works). Logs and alerts show the last 4 characters. IAM error messages contain
+The full key ID is only sent to IAM, written to the DynamoDB action log (so the undo
+command works) and put in the report schedule's input (the report needs it for
+LookupEvents). Logs and alerts show the last 4 characters. IAM error messages contain
 the key ID, so only error codes are logged, never the message.
 """
 
+import hashlib
 import json
 import logging
 import time
@@ -33,6 +37,9 @@ logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 QUARANTINE_TAG = "tripwire:quarantined"
+# Created by Terraform; the role may only create schedules named with this prefix in it.
+REPORT_SCHEDULE_GROUP = "cloudtripwire"
+REPORT_SCHEDULE_PREFIX = "cloudtripwire-report-"
 ORDER = (
     "failed",
     "deactivated",
@@ -41,6 +48,7 @@ ORDER = (
     "stopped",
     "would_stop",
     "not_stoppable",
+    "report_scheduled",
 )
 NEXT_STEPS = (
     "Next steps:",
@@ -65,7 +73,7 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _error_code(error: Exception) -> str:
+def error_code(error: Exception) -> str:
     if isinstance(error, ClientError):
         return error.response.get("Error", {}).get("Code") or "ClientError"
     return type(error).__name__
@@ -83,7 +91,7 @@ class Report:
         logger.log(level, json.dumps({"event": "killswitch_step", "outcome": outcome, **fields}))
 
     def failed(self, step: str, line: str, error: Exception, **fields: Any) -> None:
-        code = _error_code(error)
+        code = error_code(error)
         self.add("failed", f"{line} ({code})", step=step, error=code, **fields)
 
     def count(self, outcome: str) -> int:
@@ -113,10 +121,13 @@ def _log_action(table, action: Action, report: Report, shown: dict[str, str]) ->
     logger.info(json.dumps({"event": "action"} | logged))
 
 
-def deactivate_key(target: KillTarget, mode: str, now: datetime, table, report: Report) -> None:
+def deactivate_key(
+    target: KillTarget, mode: str, now: datetime, table, report: Report
+) -> str | None:
+    """Set the key Inactive (enforce). Returns the key's user name when known."""
     key = target.access_key_id
     if key is None:
-        return
+        return None
     shown = mask_key(key)
     if key.startswith("ASIA") or target.user_type not in (None, "IAMUser"):
         # Temporary STS credentials (e.g. an instance role): UpdateAccessKey can't touch them.
@@ -131,7 +142,7 @@ def deactivate_key(target: KillTarget, mode: str, now: datetime, table, report: 
             f"• Can't deactivate key {shown}: it is a temporary credential; {how}.",
             key=shown,
         )
-        return
+        return target.user_name
 
     iam = regions.get_client("iam")
     try:
@@ -146,11 +157,11 @@ def deactivate_key(target: KillTarget, mode: str, now: datetime, table, report: 
             e,
             key=shown,
         )
-        return
+        return None
 
     if mode == "observe":
         report.add("would_deactivate", f"• Would deactivate key {shown} (user {user})", key=shown)
-        return
+        return user
     try:
         iam.update_access_key(UserName=user, AccessKeyId=key, Status="Inactive")
     except Exception as e:
@@ -160,7 +171,7 @@ def deactivate_key(target: KillTarget, mode: str, now: datetime, table, report: 
             e,
             key=shown,
         )
-        return
+        return user
     undo_shown = key_undo(user, shown)
     report.add(
         "deactivated",
@@ -179,6 +190,74 @@ def deactivate_key(target: KillTarget, mode: str, now: datetime, table, report: 
         undo_command=key_undo(user, key),
     )
     _log_action(table, action, report, {"resource_id": shown, "undo_command": undo_shown})
+    return user
+
+
+def report_schedule_name(key_id: str) -> str:
+    """Same key, same name: a repeated event can't schedule a second report while the
+    first is pending. Hashed so the key ID isn't visible in the schedule list."""
+    return f"{REPORT_SCHEDULE_PREFIX}{hashlib.sha256(key_id.encode()).hexdigest()[:16]}"
+
+
+def schedule_report(
+    target: KillTarget, user: str | None, config: Config, now: datetime, report: Report
+) -> None:
+    """Create the one-time schedule that runs the activity report Lambda later.
+
+    Runs in both modes (the report is read-only) and for ASIA keys too (CloudTrail
+    records them; only UpdateAccessKey can't touch them). EventBridge Scheduler
+    (checked 2026-11-22, https://docs.aws.amazon.com/scheduler/latest/APIReference/API_CreateSchedule.html,
+    API_Target.html, UserGuide managing-schedule-delete.html): `at(...)` runs once,
+    ActionAfterCompletion=DELETE makes AWS delete the schedule after it invokes the
+    target (so this role needs no Delete permission), Target.RoleArn is required.
+    A duplicate name raises ConflictException (botocore model + moto; not stated in the
+    prose docs, confirm live in M4 session 3).
+    """
+    key = target.access_key_id
+    if key is None:
+        return
+    if not (config.report_function_arn and config.scheduler_role_arn):
+        logger.info(json.dumps({"event": "report_not_configured"}))
+        return
+    at = now + timedelta(minutes=config.report_delay_minutes)
+    request = {
+        "key_id": key,
+        "user": user,
+        "account_id": target.account_id,
+        "trigger": f"{target.source}: {target.finding_type}",
+        "triggered_at": now.isoformat(),
+    }
+    when = f"in about {config.report_delay_minutes} min"
+    try:
+        regions.get_client("scheduler").create_schedule(
+            Name=report_schedule_name(key),
+            GroupName=REPORT_SCHEDULE_GROUP,
+            Description="CloudTripwire: one-time activity report for a leaked key",
+            ScheduleExpression=f"at({at:%Y-%m-%dT%H:%M:%S})",
+            ScheduleExpressionTimezone="UTC",
+            FlexibleTimeWindow={"Mode": "OFF"},
+            ActionAfterCompletion="DELETE",
+            Target={
+                "Arn": config.report_function_arn,
+                "RoleArn": config.scheduler_role_arn,
+                "Input": json.dumps(request),
+            },
+        )
+    except Exception as e:
+        if error_code(e) == "ConflictException":
+            report.add("report_scheduled", "• Activity report: already scheduled for this key.")
+            return
+        report.failed(
+            "schedule_report",
+            "• Couldn't schedule the activity report; check CloudTrail Event history yourself",
+            e,
+        )
+        return
+    report.add(
+        "report_scheduled",
+        f"• Activity report (what the key did, from CloudTrail) {when}.",
+        at=at.isoformat(),
+    )
 
 
 def recent_instances(instances: list[dict[str, Any]], cutoff: datetime) -> list[tuple[str, str]]:
@@ -285,7 +364,7 @@ def sample_message(target: KillTarget) -> str:
     )
 
 
-def _send(message: str, config: Config) -> None:
+def send_alert(message: str, config: Config) -> None:
     try:
         sent = notify.send(
             message,
@@ -296,7 +375,7 @@ def _send(message: str, config: Config) -> None:
         )
     except Exception as e:  # notify handles channel errors; this is a last resort
         sent = {}
-        logger.error(json.dumps({"event": "notify_failed", "error": _error_code(e)}))
+        logger.error(json.dumps({"event": "notify_failed", "error": error_code(e)}))
     logger.info(json.dumps({"event": "notify_result", "channels": sent}))
 
 
@@ -310,16 +389,17 @@ def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
     if target.sample:  # checked before any AWS call: zero mutating calls in any mode
         logger.info(json.dumps({"event": "sample_finding", "finding_type": target.finding_type}))
-        _send(sample_message(target), config)
+        send_alert(sample_message(target), config)
         return {"status": "sample", "mode": mode, "finding_type": target.finding_type}
 
     now = _now()
     table = _dynamodb().Table(config.state_table)
     report = Report()
 
-    deactivate_key(target, mode, now, table, report)
+    user = deactivate_key(target, mode, now, table, report)
     regions_checked = stop_recent(target, config, now, table, report)
-    _send(build_message(target, report, mode), config)
+    schedule_report(target, user, config, now, report)  # after the urgent steps
+    send_alert(build_message(target, report, mode), config)
 
     summary: dict[str, Any] = {
         "status": "handled",
