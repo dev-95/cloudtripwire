@@ -27,12 +27,72 @@ Each step runs even if an earlier one failed; every failure becomes an alert lin
    undo there has the full key ID so it can be run as is; CloudWatch logs and alerts
    only ever show the last 4 characters. IAM error messages contain the key ID, so only
    error codes are logged.
-4. **Alert.** One message, always (even when nothing was stopped): trigger, account,
-   failures first, then what was done or would be done, then the manual next steps
-   (rotate the key, CloudTrail, unknown IAM users/keys/instances, AWS Support).
+4. **Schedule the activity report.** If the event names a key, a one-time EventBridge
+   Scheduler schedule runs the report Lambda `report_delay_minutes` later (default 20).
+   See [Activity report](#activity-report).
+5. **Alert.** One message, always (even when nothing was stopped): trigger, account,
+   failures first, then what was done or would be done, the report line, then the
+   manual next steps (rotate the key, CloudTrail, unknown IAM users/keys/instances,
+   AWS Support).
 
 `killswitch_mode = observe` makes no IAM/EC2 write calls and writes no action log; the
-alert says "Would deactivate" / "Would stop".
+alert says "Would deactivate" / "Would stop". The activity report is still scheduled,
+because it only reads CloudTrail.
+
+## Activity report
+
+The immediate alert says what the kill switch did; the follow-up report says **what the
+key did**. CloudTrail events can take 5–15 minutes to show up, so the report runs later.
+
+- **When:** the kill switch creates schedule `cloudtripwire-report-<sha256(key)[:16]>`
+  in schedule group `cloudtripwire`: `at(<now + report_delay_minutes>)` UTC, flexible
+  window off, `ActionAfterCompletion = DELETE` (AWS deletes the schedule after it runs,
+  so no role has a Delete permission). The name is derived from the key, so a repeated
+  event while the first report is pending doesn't schedule a second one (Scheduler
+  returns `ConflictException`; the alert says "already scheduled"). Its input holds the
+  full key ID, the user, account, trigger and time.
+- **Which keys:** any key in the event, including temporary `ASIA...` keys (CloudTrail
+  records them even though `UpdateAccessKey` can't touch them). GuardDuty sample
+  findings and CryptoCurrency findings (no key) get no report. A failure to schedule
+  is one alert line and doesn't affect the other steps.
+- **What it reads:** `cloudtrail:LookupEvents` with `AccessKeyId = <key>` over the last
+  `report_lookback_hours` (default 24, max 2160 = 90 days, the Event history limit), in
+  every enabled region (limited by `regions`) plus always us-east-1, where IAM and STS
+  events are recorded. Management events only (Event history has no data events).
+- **Rate limit and time budget:** LookupEvents allows 2 requests/s per region. Regions
+  run one after another; the client uses botocore adaptive retries (10 attempts), which
+  back off and then rate-limit after a `ThrottlingException`. At most 20 pages (1,000
+  calls) per region. With less than 60 s of Lambda time left it stops and lists the
+  regions it didn't check. A region that fails is listed with its error code; the others
+  still run.
+- **The message:** "🔎 CloudTripwire activity report: key ****ABCD", the user and
+  window, then **high-risk calls** one by one (time, region, event, resource names,
+  source IP; ⚠️ if it succeeded, the error code if it failed), then **every call grouped
+  by region, event name and error code** ("• eu-west-1 RunInstances ×2, failed
+  (Client.UnauthorizedOperation)"). Calls denied after deactivation show up here, which
+  tells you the attacker is still trying. Every key ID in the message is masked to its
+  last 4 characters, including keys the attacker created. Under 4,000 characters; the
+  footer (regions failed / not checked, where the full report is) is never cut.
+- **High-risk events** (`src/tripwire/report/cloudtrail.py`, `HIGH_RISK`): new IAM
+  users, keys, passwords, roles and policy changes; `RunInstances` and other compute
+  launches; key pairs and security group ingress; bucket policy/ACL and public access
+  block changes; `GetSecretValue`; CloudTrail and GuardDuty being turned off.
+- **Stored:** in the action log (`action = activity_report`, see
+  [architecture.md](architecture.md#state-table)) with the full key ID and **unmasked**
+  resource names, so you can find and deactivate a key the attacker created. If that
+  write fails the alert still goes out and says so.
+
+Facts checked 2026-11-22: LookupEvents rate limit, 50 per page, 90 days, management
+events ([API_LookupEvents](https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupEvents.html));
+`AccessKeyId` attribute key ([API_LookupAttribute](https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupAttribute.html));
+`Target.RoleArn` required, `Input` up to 256 KB ([API_Target](https://docs.aws.amazon.com/scheduler/latest/APIReference/API_Target.html));
+`at(yyyy-mm-ddThh:mm:ss)` and `ActionAfterCompletion` `NONE | DELETE`
+([API_CreateSchedule](https://docs.aws.amazon.com/scheduler/latest/APIReference/API_CreateSchedule.html),
+[deleting schedules](https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-schedule-delete.html));
+IAM/STS events recorded in us-east-1 ([CloudTrail concepts](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-concepts.html)).
+Not stated in the docs: that a duplicate schedule name returns `ConflictException`
+(it is in the botocore service model's CreateSchedule errors and moto raises it); to be
+confirmed live in M4 session 3. Fixture: `tests/fixtures/cloudtrail_lookup_events.json`.
 
 **GuardDuty sample findings are alert only, in every mode.** Findings with
 `detail.service.additionalInfo.sample = true` (from `aws guardduty

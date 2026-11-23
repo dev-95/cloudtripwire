@@ -9,7 +9,10 @@ the alerts you configure (Telegram, email). No SaaS, no telemetry.
  EventBridge daily ──► cloudtripwire-sweep ──── read only ──────────► EC2, ELBv2, CloudWatch
  EventBridge hourly ─► cloudtripwire-ttl ────── stop (enforce) ─────► EC2, RDS
  Health / GuardDuty ─► cloudtripwire-killswitch ─ deactivate key ───► IAM
-                                     │          └ stop new instances ► EC2
+                                     │          ├ stop new instances ► EC2
+                                     │          └ one-time schedule (20 min)
+                                     │                  ▼
+                                     │       cloudtripwire-report ── read only ──► CloudTrail Event history
                                      ▼
               DynamoDB cloudtripwire-state (findings, action log, alert markers)
               SSM /cloudtripwire/telegram_* ──► Telegram     SNS cloudtripwire-alerts ──► email
@@ -19,7 +22,8 @@ the alerts you configure (Telegram, email). No SaaS, no telemetry.
 |---|---|---|---|
 | `cloudtripwire-sweep` | daily schedule (`sweep_schedule`) | EC2, ELBv2, CloudWatch in every enabled region | state table (findings), alerts. Never changes your resources. |
 | `cloudtripwire-ttl` | hourly schedule (`ttl_schedule`) | EC2, RDS in every enabled region | stops expired EC2/RDS (enforce), action log, alerts |
-| `cloudtripwire-killswitch` | Health / GuardDuty events | EC2 in every enabled region, IAM | deactivates the key, stops new instances (enforce), action log, alerts |
+| `cloudtripwire-killswitch` | Health / GuardDuty events | EC2 in every enabled region, IAM | deactivates the key, stops new instances (enforce), action log, report schedule, alerts |
+| `cloudtripwire-report` (v0.2) | one-time EventBridge Scheduler schedule from the kill switch | CloudTrail `LookupEvents` in every enabled region + us-east-1 | action log (the report), alerts. Never changes your resources. |
 
 Rules per Lambda: [detectors.md](detectors.md), [ttl.md](ttl.md),
 [killswitch.md](killswitch.md). Every IAM permission: [permissions.md](permissions.md).
@@ -36,6 +40,10 @@ Rules per Lambda: [detectors.md](detectors.md), [ttl.md](ttl.md),
 - SSM SecureString parameters `/cloudtripwire/telegram_bot_token` and
   `/cloudtripwire/telegram_chat_id` (placeholders; you set the values).
 - CloudWatch alarms on each Lambda's `Errors` metric, sent to the SNS topic.
+- From v0.2 (M4 session 3): the `cloudtripwire-report` Lambda, the `cloudtripwire`
+  EventBridge Scheduler schedule group and the role Scheduler uses to invoke the
+  report. The schedules themselves are created by the kill switch and delete
+  themselves after running.
 
 ## Code layout
 
@@ -46,7 +54,8 @@ Each handler is thin: parse the event, call pure functions, write state, notify.
 | `src/tripwire/common/` | config (env vars), regions, pricing, tags/ttl parsing, DynamoDB state, notify |
 | `src/tripwire/sweep/` | handler + one module per detector |
 | `src/tripwire/ttl/handler.py` | TTL rules and stops |
-| `src/tripwire/killswitch/` | `events.py` (event parser), `handler.py` (actions, alert) |
+| `src/tripwire/killswitch/` | `events.py` (event parser), `handler.py` (actions, report schedule, alert) |
+| `src/tripwire/report/` | `cloudtrail.py` (LookupEvents paging, grouping, `HIGH_RISK`), `handler.py` (activity report) |
 
 Only the Python standard library and boto3 (in the Lambda runtime) are used: no
 layers, no `requests`. Clients are cached per region for the warm container.
@@ -55,8 +64,11 @@ layers, no `requests`. Clients are cached per region for the warm container.
 
 - **Per region / per check:** a failing region, service or resource is logged and
   skipped; the rest of the run continues and the alert says "Warning: N checks failed".
-- **Per kill switch step:** deactivate, stop and log are independent; a failure is an
-  alert line, not a crash.
+- **Per kill switch step:** deactivate, stop, log and scheduling the report are
+  independent; a failure is an alert line, not a crash.
+- **Activity report:** a failing region is listed with its error code; a time budget
+  (60 s reserve) and a 20-page cap per region stop it early, and the alert lists what
+  wasn't checked. A failed action log write still sends the alert.
 - **Per channel:** a failing alert channel is logged and doesn't block the others.
 - **Crashes** (bad config, DynamoDB unreachable) make the Lambda error, which trips its
   CloudWatch alarm. The alarm sends **email only** (SNS), so set `alert_email` even if
@@ -114,6 +126,7 @@ Helpers live in [`src/tripwire/common/state.py`](../src/tripwire/common/state.py
 |---|---|---|---|
 | Finding | `FINDING#<region>#<resource_id>` | `<detector>` | `first_seen`, `last_seen`, `status` (`open`/`resolved`), `resolved_at`, `monthly_cost_usd`, `region`, `resource_id` |
 | Action log | `ACTION#<yyyy-mm-dd>` | `<iso timestamp>#<resource_id>` | the `Action` fields, `expires_at` |
+| Activity report | `ACTION#<yyyy-mm-dd>` | `<iso timestamp>#<key id>` | `action = activity_report`, `resource_id` (full key ID), `performed = false`, `key_user`, `account_id`, `trigger`, `triggered_at`, `lookback_hours`, `lookback_start`/`_end`, `regions_checked`, `regions_failed` (region → error code), `regions_truncated`, `regions_not_checked`, `total_calls`, `groups` (region, event, error, count; max 500), `high_risk` (time, region, event, source, error, ip, resources; max 100), `expires_at` |
 | Alert-once marker | `ALERT#<resource_id>` | `<alert_type>` | `alerted_at` |
 
 - The TTL Lambda's markers use `ALERT#<region>#<resource_id>` (RDS identifiers are

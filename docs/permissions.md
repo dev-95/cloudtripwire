@@ -7,9 +7,13 @@ Rules for every role:
 
 - One role per Lambda, inline policy only (no AWS managed policies).
 - No `Delete*`, `Terminate*`, `Release*`, and no wildcard **actions**.
-- `Resource: "*"` only where AWS requires it: Describe calls and
-  `cloudwatch:GetMetricStatistics` don't support resource-level permissions. All of
-  them are read-only.
+- `Resource: "*"` only where AWS requires it: Describe calls,
+  `cloudwatch:GetMetricStatistics` and `cloudtrail:LookupEvents` don't support
+  resource-level permissions. All of them are read-only. CI enforces this:
+  `scripts/check_iam.py` fails any statement on `Resource: "*"` (or with
+  `not_resources` / `NotResource`) that uses an action outside its
+  `RESOURCE_STAR_ALLOWLIST`, or uses `not_actions` / `NotAction` at all. Each
+  allowlist entry has a comment saying why; adding one needs the maintainer's approval.
 
 ## Sweep Lambda (`cloudtripwire-sweep`)
 
@@ -130,6 +134,46 @@ give; `GetAccessKeyLastUsed` returns it). Approved 2026-11-19.
 | `ssm:GetParameter` | exactly `parameter/cloudtripwire/telegram_bot_token` and `.../telegram_chat_id` | Telegram token and chat id |
 | `dynamodb:PutItem` | the `cloudtripwire-state` table | Action log with undo commands (`state.log_action`) |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
+
+### Scheduling the activity report (v0.2; added to `terraform/iam.tf` in M4 session 3)
+
+Approved 2026-11-22. Used in both modes (the report only reads CloudTrail).
+
+| Action | Resource | Conditions | Why |
+|---|---|---|---|
+| `scheduler:CreateSchedule` | `arn:aws:scheduler:<home region>:<account>:schedule/cloudtripwire/cloudtripwire-report-*` | | Create the one-time report schedule. No `DeleteSchedule`: `ActionAfterCompletion = DELETE` makes AWS remove it after it runs. |
+| `iam:PassRole` | the `cloudtripwire-scheduler` role ARN only | `iam:PassedToService = scheduler.amazonaws.com` | Scheduler needs a role to invoke the report Lambda (`Target.RoleArn` is required). It can't pass any other role, or this one to any other service. |
+
+## Report Lambda (`cloudtripwire-report`, v0.2; added to `terraform/iam.tf` in M4 session 3)
+
+Invoked only by the report schedule. Read-only toward your resources.
+
+### Read-only discovery (`Resource: "*"`)
+
+| Action | Why |
+|---|---|
+| `ec2:DescribeRegions` | List the regions enabled in the account |
+| `cloudtrail:LookupEvents` | What the leaked key did (Event history). LookupEvents has no resource-level permissions. |
+
+### Scoped to CloudTripwire's own resources
+
+| Action | Resource | Why |
+|---|---|---|
+| `logs:CreateLogStream`, `logs:PutLogEvents` | `/aws/lambda/cloudtripwire-report` log group | Its own logs |
+| `ssm:GetParameter` | exactly `parameter/cloudtripwire/telegram_bot_token` and `.../telegram_chat_id` | Telegram token and chat id |
+| `dynamodb:PutItem` | the `cloudtripwire-state` table | Store the report in the action log (`state.log_report`) |
+| `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
+
+## Scheduler role (`cloudtripwire-scheduler`, v0.2; added in M4 session 3)
+
+Assumed by EventBridge Scheduler (`scheduler.amazonaws.com`, conditions
+`aws:SourceAccount` = your account and `aws:SourceArn` = the `cloudtripwire` schedule
+group ARN, as the Scheduler User Guide recommends against confused deputies; it says
+not to scope `aws:SourceArn` to a schedule name).
+
+| Action | Resource | Why |
+|---|---|---|
+| `lambda:InvokeFunction` | the `cloudtripwire-report` function ARN only | Run the report |
 
 ## Kill switch forwarder role (`cloudtripwire-killswitch-forward`)
 
