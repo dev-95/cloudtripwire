@@ -27,13 +27,20 @@ class Config:
     stopped_instance_days: int = 7
     nat_idle_days: int = 7
     killswitch_lookback_minutes: int = 60
+    report_delay_minutes: int = 20  # CloudTrail events can take 5-15 min to appear
+    report_lookback_hours: int = 24  # 1..2160 (90 days, the LookupEvents limit)
     channels: tuple[str, ...] = ("telegram",)
     alert_email: str = ""
     tags: Mapping[str, str] = field(default_factory=dict)
     # Set by Terraform on every Lambda; not user-facing variables.
     state_table: str = ""
     alert_topic_arn: str = ""
+    # Kill switch only: where to schedule the activity report (empty = don't schedule).
+    report_function_arn: str = ""
+    scheduler_role_arn: str = ""
 
+
+MAX_REPORT_LOOKBACK_HOURS = 2160  # LookupEvents only covers the last 90 days
 
 _INT_FIELDS = (
     "lab_grace_hours",
@@ -41,6 +48,8 @@ _INT_FIELDS = (
     "stopped_instance_days",
     "nat_idle_days",
     "killswitch_lookback_minutes",
+    "report_delay_minutes",
+    "report_lookback_hours",
 )
 
 
@@ -64,7 +73,15 @@ def load_config(env: Mapping[str, str] = os.environ) -> Config:
             errors.append(f"{name.upper()} must be one of {MODES}, got {v!r}")
         values[name] = v
 
-    for name in ("sweep_schedule", "ttl_schedule", "alert_email", "state_table", "alert_topic_arn"):
+    for name in (
+        "sweep_schedule",
+        "ttl_schedule",
+        "alert_email",
+        "state_table",
+        "alert_topic_arn",
+        "report_function_arn",
+        "scheduler_role_arn",
+    ):
         if (v := get(name)) is not None:
             values[name] = v
 
@@ -99,6 +116,11 @@ def load_config(env: Mapping[str, str] = os.environ) -> Config:
         if n <= 0:
             errors.append(f"{name.upper()} must be a positive integer, got {v!r}")
         values[name] = n
+    if values.get("report_lookback_hours", 1) > MAX_REPORT_LOOKBACK_HOURS:
+        errors.append(
+            f"REPORT_LOOKBACK_HOURS must be 1..{MAX_REPORT_LOOKBACK_HOURS} (90 days),"
+            f" got {values['report_lookback_hours']}"
+        )
 
     if v := get("tags"):
         try:

@@ -170,6 +170,22 @@ def test_log_action_with_expiry(table):
     assert item["expires_at"] == int((ts + timedelta(days=90)).timestamp())
 
 
+def test_log_report_uses_action_log_keys_and_expiry(table):
+    ts = datetime(2026, 11, 22, 12, 20, tzinfo=UTC)
+    report = {"total_calls": 2, "groups": [{"region": "us-east-1", "event": "X", "count": 2}]}
+
+    state.log_report(table, "AKIAEXAMPLE0000TEST", report, ts)
+
+    item = table.get_item(
+        Key={"pk": "ACTION#2026-11-22", "sk": f"{ts.isoformat()}#AKIAEXAMPLE0000TEST"}
+    )["Item"]
+    assert item["action"] == "activity_report"
+    assert item["performed"] is False
+    assert item["resource_id"] == "AKIAEXAMPLE0000TEST"
+    assert item["total_calls"] == 2 and item["groups"][0]["event"] == "X"
+    assert item["expires_at"] == int((ts + timedelta(days=90)).timestamp())
+
+
 # --- alert dedup ---
 
 

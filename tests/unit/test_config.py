@@ -47,6 +47,29 @@ def test_full_env():
     assert cfg.ttl_schedule == "rate(30 minutes)"
 
 
+def test_report_settings():
+    cfg = load_config(
+        {
+            "REPORT_DELAY_MINUTES": "30",
+            "REPORT_LOOKBACK_HOURS": "2160",
+            "REPORT_FUNCTION_ARN": "arn:aws:lambda:us-east-1:123456789012:function:r",
+            "SCHEDULER_ROLE_ARN": "arn:aws:iam::123456789012:role/s",
+        }
+    )
+    assert cfg.report_delay_minutes == 30
+    assert cfg.report_lookback_hours == 2160
+    assert cfg.report_function_arn.endswith(":function:r")
+    assert cfg.scheduler_role_arn.endswith(":role/s")
+    defaults = load_config({})
+    assert (defaults.report_delay_minutes, defaults.report_lookback_hours) == (20, 24)
+
+
+@pytest.mark.parametrize("hours", ["0", "2161", "-5", "a day"])
+def test_report_lookback_must_be_1_to_2160(hours):
+    with pytest.raises(ConfigError, match="REPORT_LOOKBACK_HOURS"):
+        load_config({"REPORT_LOOKBACK_HOURS": hours})
+
+
 def test_empty_regions_means_all():
     assert load_config({"REGIONS": ""}).regions == ()
 

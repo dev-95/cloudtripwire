@@ -135,15 +135,34 @@ def resolve_missing(
     return resolved
 
 
+def _action_item(ts: datetime, resource_id: str) -> dict[str, Any]:
+    return {
+        "pk": f"ACTION#{ts.date().isoformat()}",
+        "sk": f"{ts.isoformat()}#{resource_id}",
+        TTL_ATTRIBUTE: int((ts + ACTION_RETENTION).timestamp()),
+    }
+
+
 def log_action(table, action: Action) -> None:
-    ts = action.timestamp
+    table.put_item(Item=action.to_dict() | _action_item(action.timestamp, action.resource_id))
+
+
+def log_report(table, key_id: str, report: dict[str, Any], now: datetime) -> None:
+    """Store a kill switch activity report in the action log (same keys and retention).
+
+    `report` must be DynamoDB-ready (str/int/bool/list/dict, no floats). The full key ID
+    is kept, like the deactivate_key action, so the two can be matched.
+    """
     table.put_item(
-        Item=action.to_dict()
-        | {
-            "pk": f"ACTION#{ts.date().isoformat()}",
-            "sk": f"{ts.isoformat()}#{action.resource_id}",
-            TTL_ATTRIBUTE: int((ts + ACTION_RETENTION).timestamp()),
+        Item={
+            "action": "activity_report",
+            "resource_id": key_id,
+            "region": "global",
+            "performed": False,  # read-only: nothing was changed
+            "timestamp": now.isoformat(),
         }
+        | report
+        | _action_item(now, key_id)
     )
 
 
