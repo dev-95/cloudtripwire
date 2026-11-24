@@ -158,3 +158,28 @@ resource "aws_cloudwatch_metric_alarm" "ttl_errors" {
   alarm_actions       = [aws_sns_topic.alerts.arn]
   tags                = var.tags
 }
+
+# --- Activity report ---
+# The kill switch creates one-time schedules in this group (name must match
+# killswitch.handler.REPORT_SCHEDULE_GROUP); AWS deletes each after it runs.
+resource "aws_scheduler_schedule_group" "cloudtripwire" {
+  name = local.name
+  tags = var.tags
+}
+
+# The report runs at most once per key (no async retries: lambda.tf), so any error alerts.
+resource "aws_cloudwatch_metric_alarm" "report_errors" {
+  alarm_name          = "${local.name}-report-errors"
+  alarm_description   = "CloudTripwire activity report Lambda failed. Check its CloudWatch logs and CloudTrail Event history."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Errors"
+  dimensions          = { FunctionName = aws_lambda_function.report.function_name }
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 1
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  treat_missing_data  = "notBreaching"
+  alarm_actions       = [aws_sns_topic.alerts.arn]
+  tags                = var.tags
+}

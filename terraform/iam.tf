@@ -254,12 +254,127 @@ data "aws_iam_policy_document" "killswitch" {
     actions   = ["sns:Publish"]
     resources = [aws_sns_topic.alerts.arn]
   }
+
+  # One-time activity report schedule (killswitch.handler.schedule_report). No Delete:
+  # ActionAfterCompletion = DELETE makes AWS remove it after it runs.
+  statement {
+    sid       = "ScheduleReport"
+    actions   = ["scheduler:CreateSchedule"]
+    resources = ["arn:${local.partition}:scheduler:${local.region}:${local.account_id}:schedule/${aws_scheduler_schedule_group.cloudtripwire.name}/${local.name}-report-*"]
+  }
+
+  # Scheduler needs a role to invoke the report Lambda: only this role, only to Scheduler.
+  statement {
+    sid       = "PassSchedulerRole"
+    actions   = ["iam:PassRole"]
+    resources = [aws_iam_role.scheduler.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = ["scheduler.amazonaws.com"]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "killswitch" {
   name   = "${local.name}-killswitch"
   role   = aws_iam_role.killswitch.id
   policy = data.aws_iam_policy_document.killswitch.json
+}
+
+# --- Activity report Lambda (invoked once per leaked key by the report schedule) ---
+
+resource "aws_iam_role" "report" {
+  name               = "${local.name}-report"
+  assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
+  tags               = var.tags
+}
+
+data "aws_iam_policy_document" "report" {
+  # Neither call supports resource-level permissions; both read-only.
+  statement {
+    sid       = "ReadOnlyDiscovery"
+    actions   = ["ec2:DescribeRegions", "cloudtrail:LookupEvents"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "OwnLogs"
+    actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
+    resources = ["${aws_cloudwatch_log_group.report.arn}:*"]
+  }
+
+  statement {
+    sid     = "ReadSecrets"
+    actions = ["ssm:GetParameter"]
+    resources = [
+      for p in ["telegram_bot_token", "telegram_chat_id"] :
+      "arn:${local.partition}:ssm:${local.region}:${local.account_id}:parameter${local.ssm_prefix}/${p}"
+    ]
+  }
+
+  # The report item in the action log (state.log_report).
+  statement {
+    sid       = "StateTable"
+    actions   = ["dynamodb:PutItem"]
+    resources = [aws_dynamodb_table.state.arn]
+  }
+
+  statement {
+    sid       = "PublishAlerts"
+    actions   = ["sns:Publish"]
+    resources = [aws_sns_topic.alerts.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "report" {
+  name   = "${local.name}-report"
+  role   = aws_iam_role.report.id
+  policy = data.aws_iam_policy_document.report.json
+}
+
+# --- Scheduler role (EventBridge Scheduler runs the report Lambda with it) ---
+
+# Confused-deputy guard from the Scheduler User Guide: this account and this schedule
+# group only (it advises against scoping aws:SourceArn to a schedule name).
+data "aws_iam_policy_document" "scheduler_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "Service"
+      identifiers = ["scheduler.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = [local.account_id]
+    }
+    condition {
+      test     = "ArnEquals"
+      variable = "aws:SourceArn"
+      values   = [aws_scheduler_schedule_group.cloudtripwire.arn]
+    }
+  }
+}
+
+resource "aws_iam_role" "scheduler" {
+  name               = "${local.name}-scheduler"
+  assume_role_policy = data.aws_iam_policy_document.scheduler_assume.json
+  tags               = var.tags
+}
+
+data "aws_iam_policy_document" "scheduler" {
+  statement {
+    sid       = "InvokeReport"
+    actions   = ["lambda:InvokeFunction"]
+    resources = [aws_lambda_function.report.arn]
+  }
+}
+
+resource "aws_iam_role_policy" "scheduler" {
+  name   = "${local.name}-scheduler"
+  role   = aws_iam_role.scheduler.id
+  policy = data.aws_iam_policy_document.scheduler.json
 }
 
 # --- Kill switch forwarder (only when the home region isn't us-east-1) ---

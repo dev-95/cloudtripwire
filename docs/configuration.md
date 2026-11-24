@@ -93,6 +93,8 @@ All are Terraform variables on the module.
 | `stopped_instance_days` | `7` | Instances stopped longer than this are flagged |
 | `nat_idle_days` | `7` | NAT gateway traffic lookback |
 | `killswitch_lookback_minutes` | `60` | Instances launched this recently get stopped by the kill switch |
+| `report_delay_minutes` | `20` | Minutes after the kill switch before the activity report reads CloudTrail (events take 5–15 min to appear) |
+| `report_lookback_hours` | `24` | How far back the activity report looks, 1–2160 (90 days, the CloudTrail Event history limit) |
 | `channels` | `["telegram"]` | Any of `telegram`, `email` |
 | `alert_email` | `""` | Email for alerts and crash alarms (you must confirm the subscription) |
 | `cli_profile` | `""` | Adds `--profile` to the `ssm_setup_commands` output |

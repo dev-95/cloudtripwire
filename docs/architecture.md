@@ -40,7 +40,7 @@ Rules per Lambda: [detectors.md](detectors.md), [ttl.md](ttl.md),
 - SSM SecureString parameters `/cloudtripwire/telegram_bot_token` and
   `/cloudtripwire/telegram_chat_id` (placeholders; you set the values).
 - CloudWatch alarms on each Lambda's `Errors` metric, sent to the SNS topic.
-- From v0.2 (M4 session 3): the `cloudtripwire-report` Lambda, the `cloudtripwire`
+- From v0.2: the `cloudtripwire-report` Lambda, the `cloudtripwire`
   EventBridge Scheduler schedule group and the role Scheduler uses to invoke the
   report. The schedules themselves are created by the kill switch and delete
   themselves after running.

@@ -81,6 +81,12 @@ key did**. CloudTrail events can take 5–15 minutes to show up, so the report r
   [architecture.md](architecture.md#state-table)) with the full key ID and **unmasked**
   resource names, so you can find and deactivate a key the attacker created. If that
   write fails the alert still goes out and says so.
+- **Runs once, no retries:** Scheduler invokes the Lambda asynchronously, so Lambda's
+  async retries would apply (by default 2 more attempts after an error or timeout) and
+  a retry could send a second alert. The report Lambda's event invoke config sets
+  `maximum_retry_attempts = 0`; a failed run trips the `cloudtripwire-report-errors`
+  alarm (email) instead. Scheduler's own `RetryPolicy` covers failed deliveries (the
+  invoke call itself failing), not function errors.
 
 Facts checked 2026-11-22: LookupEvents rate limit, 50 per page, 90 days, management
 events ([API_LookupEvents](https://docs.aws.amazon.com/awscloudtrail/latest/APIReference/API_LookupEvents.html));
@@ -90,9 +96,19 @@ events ([API_LookupEvents](https://docs.aws.amazon.com/awscloudtrail/latest/APIR
 ([API_CreateSchedule](https://docs.aws.amazon.com/scheduler/latest/APIReference/API_CreateSchedule.html),
 [deleting schedules](https://docs.aws.amazon.com/scheduler/latest/UserGuide/managing-schedule-delete.html));
 IAM/STS events recorded in us-east-1 ([CloudTrail concepts](https://docs.aws.amazon.com/awscloudtrail/latest/userguide/cloudtrail-concepts.html)).
-Not stated in the docs: that a duplicate schedule name returns `ConflictException`
-(it is in the botocore service model's CreateSchedule errors and moto raises it); to be
-confirmed live in M4 session 3. Fixture: `tests/fixtures/cloudtrail_lookup_events.json`.
+Checked 2026-11-23: "EventBridge Scheduler invokes your Lambda function asynchronously"
+([Lambda with Scheduler](https://docs.aws.amazon.com/lambda/latest/dg/with-eventbridge-scheduler.html));
+async retries default to 2, configurable 0–2
+([async error handling](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html),
+[async configuration](https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-configuring.html)).
+Scheduler's `RetryPolicy` defaults aren't stated in the API reference (only ranges 0–185
+attempts, 60–86,400 s; the live defaults are below), and its retry page didn't render,
+so "delivery failures only" is from the at-least-once wording in [What is Scheduler](https://docs.aws.amazon.com/scheduler/latest/UserGuide/what-is-scheduler.html), not a quoted rule.
+Not stated in the docs, confirmed live on 2026-11-24 (test account): a duplicate
+schedule name returns `ConflictException` (it is also in the botocore service model and
+moto raises it); a schedule created with no `RetryPolicy` gets `MaximumRetryAttempts`
+185 and `MaximumEventAgeInSeconds` 86400; with `ActionAfterCompletion = DELETE` the
+schedule is gone after it runs. Fixture: `tests/fixtures/cloudtrail_lookup_events.json`.
 
 **GuardDuty sample findings are alert only, in every mode.** Findings with
 `detail.service.additionalInfo.sample = true` (from `aws guardduty

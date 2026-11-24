@@ -116,6 +116,9 @@ resource "aws_lambda_function" "killswitch" {
     variables = {
       KILLSWITCH_MODE             = var.killswitch_mode
       KILLSWITCH_LOOKBACK_MINUTES = tostring(var.killswitch_lookback_minutes)
+      REPORT_DELAY_MINUTES        = tostring(var.report_delay_minutes)
+      REPORT_FUNCTION_ARN         = aws_lambda_function.report.arn
+      SCHEDULER_ROLE_ARN          = aws_iam_role.scheduler.arn
       REGIONS                     = join(",", var.regions)
       CHANNELS                    = join(",", var.channels)
       ALERT_EMAIL                 = var.alert_email
@@ -134,4 +137,56 @@ resource "aws_lambda_function" "killswitch" {
       error_message = "alert_email is required when channels includes \"email\"."
     }
   }
+}
+
+resource "aws_cloudwatch_log_group" "report" {
+  name              = "/aws/lambda/${local.name}-report"
+  retention_in_days = 30
+  tags              = var.tags
+}
+
+# 600 s: LookupEvents allows 2 requests/s per region, and the handler stops looking up
+# with 60 s left (report.handler.BUDGET_RESERVE_MS) so it can still save and alert.
+resource "aws_lambda_function" "report" {
+  function_name    = "${local.name}-report"
+  description      = "CloudTripwire leaked-key activity report (CloudTrail)"
+  role             = aws_iam_role.report.arn
+  runtime          = "python3.12"
+  handler          = "tripwire.report.handler.handler"
+  filename         = data.archive_file.lambda.output_path
+  source_code_hash = data.archive_file.lambda.output_base64sha256
+  timeout          = 600
+  memory_size      = 256
+
+  environment {
+    variables = {
+      REPORT_LOOKBACK_HOURS = tostring(var.report_lookback_hours)
+      REGIONS               = join(",", var.regions)
+      CHANNELS              = join(",", var.channels)
+      ALERT_EMAIL           = var.alert_email
+      STATE_TABLE           = aws_dynamodb_table.state.name
+      ALERT_TOPIC_ARN       = aws_sns_topic.alerts.arn
+    }
+  }
+
+  tags = var.tags
+
+  depends_on = [aws_cloudwatch_log_group.report, aws_iam_role_policy.report]
+
+  lifecycle {
+    precondition {
+      condition     = !contains(var.channels, "email") || var.alert_email != ""
+      error_message = "alert_email is required when channels includes \"email\"."
+    }
+  }
+}
+
+# Scheduler invokes Lambda asynchronously, so Lambda's async retries apply (2 by default
+# on a function error or timeout). A retried report could send a second alert, so no
+# retries; the report-errors alarm reports the failure.
+# https://docs.aws.amazon.com/lambda/latest/dg/with-eventbridge-scheduler.html
+# https://docs.aws.amazon.com/lambda/latest/dg/invocation-async-error-handling.html
+resource "aws_lambda_function_event_invoke_config" "report" {
+  function_name          = aws_lambda_function.report.function_name
+  maximum_retry_attempts = 0
 }

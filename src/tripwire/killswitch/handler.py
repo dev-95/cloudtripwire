@@ -211,7 +211,7 @@ def schedule_report(
     ActionAfterCompletion=DELETE makes AWS delete the schedule after it invokes the
     target (so this role needs no Delete permission), Target.RoleArn is required.
     A duplicate name raises ConflictException (botocore model + moto; not stated in the
-    prose docs, confirm live in M4 session 3).
+    prose docs, confirmed live 2026-11-24).
     """
     key = target.access_key_id
     if key is None:

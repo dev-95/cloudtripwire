@@ -29,6 +29,9 @@ def test_ci_file_holds_every_lambda_policy():
         "iam:UpdateAccessKey",  # killswitch
         "iam:GetAccessKeyLastUsed",
         "events:PutEvents",  # killswitch forwarder
+        "scheduler:CreateSchedule",  # killswitch: report schedule
+        "cloudtrail:LookupEvents",  # report
+        "lambda:InvokeFunction",  # scheduler role
     ):
         assert action in actions
     others = [p.name for p in (ROOT / "terraform").glob("*.tf") if p.name != "iam.tf"]

@@ -114,6 +114,28 @@ variable "killswitch_lookback_minutes" {
   }
 }
 
+variable "report_delay_minutes" {
+  description = "Minutes after the kill switch fires before the activity report reads CloudTrail (events can take 5-15 min to appear)."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.report_delay_minutes > 0 && floor(var.report_delay_minutes) == var.report_delay_minutes
+    error_message = "report_delay_minutes must be a positive whole number."
+  }
+}
+
+variable "report_lookback_hours" {
+  description = "How far back the activity report looks in CloudTrail Event history, in hours (max 2160 = 90 days, the LookupEvents limit)."
+  type        = number
+  default     = 24
+
+  validation {
+    condition     = var.report_lookback_hours >= 1 && var.report_lookback_hours <= 2160 && floor(var.report_lookback_hours) == var.report_lookback_hours
+    error_message = "report_lookback_hours must be a whole number from 1 to 2160 (90 days)."
+  }
+}
+
 variable "channels" {
   description = "Alert channels: any of \"telegram\", \"email\". Slack arrives in v0.2."
   type        = list(string)

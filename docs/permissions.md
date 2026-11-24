@@ -135,7 +135,7 @@ give; `GetAccessKeyLastUsed` returns it). Approved 2026-11-19.
 | `dynamodb:PutItem` | the `cloudtripwire-state` table | Action log with undo commands (`state.log_action`) |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
 
-### Scheduling the activity report (v0.2; added to `terraform/iam.tf` in M4 session 3)
+### Scheduling the activity report (v0.2)
 
 Approved 2026-11-22. Used in both modes (the report only reads CloudTrail).
 
@@ -144,7 +144,7 @@ Approved 2026-11-22. Used in both modes (the report only reads CloudTrail).
 | `scheduler:CreateSchedule` | `arn:aws:scheduler:<home region>:<account>:schedule/cloudtripwire/cloudtripwire-report-*` | | Create the one-time report schedule. No `DeleteSchedule`: `ActionAfterCompletion = DELETE` makes AWS remove it after it runs. |
 | `iam:PassRole` | the `cloudtripwire-scheduler` role ARN only | `iam:PassedToService = scheduler.amazonaws.com` | Scheduler needs a role to invoke the report Lambda (`Target.RoleArn` is required). It can't pass any other role, or this one to any other service. |
 
-## Report Lambda (`cloudtripwire-report`, v0.2; added to `terraform/iam.tf` in M4 session 3)
+## Report Lambda (`cloudtripwire-report`, v0.2)
 
 Invoked only by the report schedule. Read-only toward your resources.
 
@@ -164,7 +164,7 @@ Invoked only by the report schedule. Read-only toward your resources.
 | `dynamodb:PutItem` | the `cloudtripwire-state` table | Store the report in the action log (`state.log_report`) |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
 
-## Scheduler role (`cloudtripwire-scheduler`, v0.2; added in M4 session 3)
+## Scheduler role (`cloudtripwire-scheduler`, v0.2)
 
 Assumed by EventBridge Scheduler (`scheduler.amazonaws.com`, conditions
 `aws:SourceAccount` = your account and `aws:SourceArn` = the `cloudtripwire` schedule
