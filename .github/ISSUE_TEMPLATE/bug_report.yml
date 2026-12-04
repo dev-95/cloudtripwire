@@ -1,0 +1,52 @@
+name: Bug report
+description: Something CloudTripwire did (or didn't do) that looks wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Remove account IDs, access key IDs, tokens and webhook URLs** before posting.
+        Security problems go to the private form instead: https://github.com/dev-95/cloudtripwire/security/advisories/new
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Release tag or commit (e.g. v0.2.0)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - One-click CloudFormation
+        - Terraform module
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part?
+      options:
+        - Sweep (daily digest)
+        - TTL timers
+        - Kill switch
+        - Activity report
+        - Alerts (Telegram / Slack / email)
+        - Install / uninstall
+        - Docs
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: From the Lambda's CloudWatch logs (secrets removed)
+      render: text

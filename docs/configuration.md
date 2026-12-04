@@ -6,7 +6,7 @@ Full install steps, every variable, cost, FAQ and uninstall. Back to the
 ## Install (Terraform, about 2 minutes)
 
 You need Terraform 1.5+, the AWS CLI signed in to the account you want to protect, and
-a Telegram bot, a Slack incoming webhook, or just an email address.
+a Slack incoming webhook, an email address, or a Telegram bot.
 
 **1. Add the module.** Create `main.tf` in an empty folder:
 
@@ -36,7 +36,7 @@ module "cloudtripwire" {
     aws.us_east_1 = aws.us_east_1
   }
 
-  channels    = ["telegram", "email"]
+  channels    = ["slack", "email"] # any of slack, email, telegram
   alert_email = "you@example.com" # also receives crash alarms; recommended
 }
 
@@ -54,7 +54,7 @@ terraform apply
 
 Confirm the subscription email AWS sends to `alert_email`.
 
-**3. Store your Telegram or Slack secrets** (skip if you only use email). Create a bot with
+**3. Store your Slack or Telegram secrets** (skip if you only use email). Create a bot with
 [@BotFather](https://t.me/BotFather) to get its token, send your bot any message,
 then open `https://api.telegram.org/bot<token>/getUpdates` and copy `"chat":{"id":...}`.
 Run the two PowerShell lines in the `ssm_setup_commands` output, one at a time; each

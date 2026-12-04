@@ -2,7 +2,7 @@
 
 Everything runs in your own AWS account, in the region you deploy to (the **home
 region**), plus two forwarding rules in us-east-1. Nothing leaves the account except
-the alerts you configure (Telegram, Slack, email). No SaaS, no telemetry.
+the alerts you configure (Slack, email, Telegram). No SaaS, no telemetry.
 
 ```
                          home region                                   every enabled region

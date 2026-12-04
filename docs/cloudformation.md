@@ -21,9 +21,9 @@ Pick the region you want CloudTripwire to live in. It still scans every enabled 
 
 On the review page:
 
-- **Channels**: `email` by default. Add `telegram` and/or `slack` (comma separated) if
-  you want them.
-- **AlertEmail**: your address. Recommended even with Telegram or Slack, because crash
+- **Channels**: `email` by default. Add `slack` (and `telegram`, if you use it), comma
+  separated, for example `slack,email`.
+- **AlertEmail**: your address. Recommended even with Slack or Telegram, because crash
   alarms only go to email.
 - **Mode** stays `observe` until you trust it. The kill switch is `enforce` by default
   (ADR 0002); every action it takes is reversible.
@@ -43,7 +43,7 @@ and set **HomeRegion** to the region of your main stack.
 
 Why two stacks and not one: see [ADR 0003](decisions/0003-cloudformation-two-stacks.md).
 
-## 3. Telegram or Slack secrets (optional)
+## 3. Slack or Telegram secrets (optional)
 
 CloudFormation can't create SecureString parameters, so you store the secrets yourself.
 The main stack's **Outputs** tab has ready PowerShell lines (`TelegramTokenSetup`,

@@ -1,60 +1,70 @@
+<div align="center">
+
+<img src="docs/images/logo.svg" width="120" alt="CloudTripwire logo">
+
 # CloudTripwire
 
-![CI](https://github.com/dev-95/cloudtripwire/actions/workflows/ci.yml/badge.svg)
+**Stop surprise AWS bills before they happen.**<br>
+Finds forgotten resources, stops your test instances when their timer runs out, and shuts down leaked access keys as soon as AWS reports them.<br>
+It runs entirely in your own AWS account, and it never deletes anything.
 
-Catch the AWS mistakes that turn into surprise bills, from inside your own account.
+[![CI](https://github.com/dev-95/cloudtripwire/actions/workflows/ci.yml/badge.svg)](https://github.com/dev-95/cloudtripwire/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/dev-95/cloudtripwire)](https://github.com/dev-95/cloudtripwire/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![Stars](https://img.shields.io/github/stars/dev-95/cloudtripwire?style=flat)](https://github.com/dev-95/cloudtripwire/stargazers)
 
-## Why I built this
+[Quick start](#quick-start) · [What it catches](#what-it-catches) · [Safe by design](#safe-by-design) · [Docs](#docs) · [Discussions](https://github.com/dev-95/cloudtripwire/discussions) · [Contributing](CONTRIBUTING.md)
 
-While studying for AWS certs I kept running into the same two stories on r/aws and r/AWSCertifications.
+</div>
 
-Someone follows a tutorial, deletes the EC2 instance at the end, and forgets the NAT gateway. It bills $32 a month until the invoice shows up. Or someone pushes an access key to GitHub by accident, and within minutes there are crypto miners running in regions they have never opened.
+---
 
-AWS Budgets tells you about this after the money is already spent. I wanted something that finds the cause, deals with it, and runs in my own account so nobody else ever gets my credentials. It also had to be something I'd trust enough to leave switched on.
+## What it looks like
 
-## What it does
+When AWS reports one of your access keys as leaked, CloudTripwire deactivates the key and stops anything launched in the last hour right away. About 20 minutes later it sends a second message listing what the key did, read from CloudTrail.
 
-One Terraform module, three Lambdas:
+<table>
+<tr>
+<td width="50%"><img src="docs/images/killswitch-email.jpg" alt="Kill switch alert by email: key deactivated, instance stopped, undo commands"></td>
+<td width="50%"><img src="docs/images/report-slack.png" alt="Activity report in Slack: what the leaked key did, region by region"></td>
+</tr>
+<tr>
+<td align="center"><sub>Right away, by email: what it did, and how to undo it</sub></td>
+<td align="center"><sub>20 minutes later, in Slack: what the key did</sub></td>
+</tr>
+</table>
 
-- The **sweep** runs once a day across every enabled region and finds resources that are still billing for nothing: unattached volumes, idle Elastic IPs and NAT gateways, empty load balancers, old snapshots, instances stopped for weeks. It sends a digest with what each one costs per month. It only reports.
-- The **TTL timer** checks every hour for EC2 and RDS instances tagged `ttl=4h` (or `30m`, `2d`, a date). It warns you an hour before, then stops the instance when time is up.
-- The **kill switch** listens for AWS's own "your key was exposed publicly" alert. When it fires, it deactivates the key, stops anything launched in the last hour, and tells you exactly what it did and how to undo it.
+Alerts go to Slack and email, and to Telegram if you prefer it. More examples: [kill switch alert in Telegram](docs/images/killswitch-alert.png), [daily digest and TTL alerts](docs/images/sweep-and-ttl.png), [report in Telegram](docs/images/report-telegram.png).
 
-These are real alerts from my test account:
+## Who it's for
 
-<img src="docs/images/sweep-and-ttl.png" alt="Telegram alerts: zombie digest, TTL warning, TTL stop" width="400">
+- **People learning AWS:** you followed a tutorial, cleaned up, and a NAT gateway is still billing $32 a month.
+- **Solo developers and side projects:** no time to check 17 regions for leftovers.
+- **Small teams with no FinOps or security person:** you want a safety net, not another dashboard to watch.
 
-<img src="docs/images/killswitch-alert.png" alt="Telegram kill switch alert with undo commands" width="400">
+## Quick start
 
-<img src="docs/images/killswitch-email.jpg" alt="The same kill switch alert delivered by email" width="600">
+### Option A: one-click install (recommended)
 
-*The same alert by email*
+No Terraform, no code. Pick your region, click **Launch**, type your email, and create the stack.
 
-## How it works
+| Your region | |
+|---|---|
+| us-east-1 (N. Virginia) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=us-east-1#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-us-east-1.s3.us-east-1.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| us-east-2 (Ohio) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=us-east-2#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-us-east-2.s3.us-east-2.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| us-west-2 (Oregon) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=us-west-2#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-us-west-2.s3.us-west-2.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| ca-central-1 (Canada) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=ca-central-1#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-ca-central-1.s3.ca-central-1.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| eu-west-1 (Ireland) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=eu-west-1#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-eu-west-1.s3.eu-west-1.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| eu-central-1 (Frankfurt) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=eu-central-1#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-eu-central-1.s3.eu-central-1.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| ap-south-1 (Mumbai) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=ap-south-1#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-ap-south-1.s3.ap-south-1.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
+| ap-southeast-1 (Singapore) | [Launch](https://console.aws.amazon.com/cloudformation/home?region=ap-southeast-1#/stacks/create/review?templateURL=https://cloudtripwire-artifacts-ap-southeast-1.s3.ap-southeast-1.amazonaws.com/latest/cloudtripwire.yaml&stackName=cloudtripwire) |
 
-```mermaid
-flowchart LR
-    subgraph useast1["us-east-1"]
-        health["AWS Health<br/>leaked-key event"] --> fwd["forwarding rule"]
-    end
-    subgraph home["your home region"]
-        daily["daily schedule"] --> sweep["sweep Lambda"]
-        hourly["hourly schedule"] --> ttl["ttl Lambda"]
-        fwd --> bus["default event bus"] --> ks["kill switch Lambda"]
-        sweep --> db[("DynamoDB<br/>state + action log")]
-        ttl --> db
-        ks --> db
-        sweep & ttl & ks --> alerts["Telegram / Slack / email"]
-    end
-```
+If your region isn't us-east-1, also launch the small [forwarder stack](docs/cloudformation.md#2-forwarder-stack-us-east-1-only-if-your-home-region-isnt-us-east-1) in us-east-1: AWS only sends leaked-key alerts there. Full walkthrough, other regions and uninstall: [docs/cloudformation.md](docs/cloudformation.md).
 
-AWS only sends leaked-key events to us-east-1, wherever you deploy. So the module puts two small forwarding rules there and keeps everything else in the region you choose. More detail in [docs/architecture.md](docs/architecture.md).
+### Option B: Terraform
 
-## Try it
-
-**No Terraform?** Use the one-click CloudFormation install: pick your region in [docs/cloudformation.md](docs/cloudformation.md), click Launch, type your email, done. If your region isn't us-east-1, there's a second small stack for the leaked-key forwarding.
-
-**With Terraform:** you need Terraform 1.5+, the AWS CLI signed in to the account you want to protect, and a Telegram bot, a Slack webhook or an email address.
+<details>
+<summary>Terraform module (Terraform 1.5+, AWS provider 6.x)</summary>
 
 ```hcl
 provider "aws" {
@@ -73,7 +83,7 @@ module "cloudtripwire" {
     aws.us_east_1 = aws.us_east_1
   }
 
-  channels    = ["telegram", "email"]
+  channels    = ["slack", "email"] # any of slack, email, telegram
   alert_email = "you@example.com"
 }
 
@@ -82,56 +92,131 @@ output "ssm_setup_commands" {
 }
 ```
 
-Run `terraform init` and `terraform apply`, confirm the subscription email, then run the commands from the `ssm_setup_commands` output to store your Telegram token and chat ID in SSM. Full setup, every variable and how to uninstall: [docs/configuration.md](docs/configuration.md).
+Run `terraform init` and `terraform apply`, confirm the subscription email, then run the `ssm_setup_commands` output to store your Slack webhook (or Telegram bot token) in SSM. Every variable and how to uninstall: [docs/configuration.md](docs/configuration.md).
 
-## Decisions I made on purpose
+</details>
 
-**It stops things. It never deletes them.** A "zombie" volume might be the only copy of someone's data. CloudTripwire stops instances and deactivates keys, and every action comes with a one-line undo command. Deleting is your call; the sweep only suggests the command. ([ADR 0001](docs/decisions/0001-stop-not-delete.md))
+### Then try it
 
-**TTL starts in observe mode, the kill switch doesn't.** TTL only reports "would stop" until you switch it to `enforce`. The kill switch acts by default, because a leaked key gets abused faster than anyone can read an alert, and everything it does can be reversed. You can set it to observe if you'd rather decide yourself. ([ADR 0002](docs/decisions/0002-killswitch-enforce-default.md))
+```
+aws lambda invoke --function-name cloudtripwire-sweep --cli-read-timeout 310 out.json
+```
 
-**You can opt anything out.** Tag a resource `tripwire=ignore` and it's never flagged or touched. The IAM policies enforce that too, so a bug in my code still can't stop it.
+You get a digest of anything still billing for nothing. If there's nothing to report, you get an all-clear on Mondays.
 
-**Every permission is written down.** Each Lambda has its own role, there are no wildcard actions, and CI fails if a `Delete`, `Terminate` or `Release` action ever appears. Each permission and the reason for it is in [docs/permissions.md](docs/permissions.md).
+## What it catches
 
-## What broke along the way
+**The daily sweep** checks every enabled region. It only reports and never changes anything.
 
-The first deploy failed to send a single Telegram message, four different ways. Two of them came from the same thing: pasting the bot token and chat ID into PowerShell kept the quotes around them, and SSM stored them as part of the value. The setup commands now strip them, and failed sends log Telegram's actual error so the next problem is obvious.
+| Forgotten resource | What it typically costs | What you get |
+|---|---|---|
+| Idle NAT gateway (no traffic in 7 days) | ~$32.85 a month each | Cost estimate + the delete command to run yourself |
+| Unattached Elastic IP | ~$3.65 a month each | Same |
+| Load balancer with no targets | ~$16.43 a month each | Same |
+| Unattached EBS volume | $0.08 per GB-month (gp3) | Same |
+| Snapshot older than 90 days, used by no AMI | $0.05 per GB-month | Same |
+| Instance stopped for over 7 days | its EBS volumes keep billing | Same |
 
-My first IAM policy included `kms:Decrypt` for the SSM secrets. I took it out and tested again on real AWS. It still worked, because the AWS-managed SSM key already allows decryption through SSM. That's one less permission to explain.
+<sub>us-east-1 list prices, re-verified 2026-11-20. Detection rules and cost formulas: [docs/detectors.md](docs/detectors.md).</sub>
 
-I planned to test the kill switch's cross-region routing with GuardDuty sample findings. My test account is on the AWS Free plan, which doesn't allow GuardDuty. So I proved the path with a temporary custom event sent from us-east-1, watched it arrive in ca-central-1 with its source intact, and deleted the test rules afterwards. Planning the GuardDuty test also made me add a guard so GuardDuty sample findings can never trigger the kill switch, since they'd otherwise stop any recently launched instance.
+**TTL timers:** tag an EC2 or RDS instance `ttl=4h` (or `30m`, `2d`, or a date). You get a warning an hour before it expires. When time is up it reports "would stop" by default, or stops the instance once you turn on `enforce`. [Rules](docs/ttl.md).
 
-During the live kill switch test, the Telegram send took about 10 seconds, right at the 10-second timeout. I raised it to 15.
+**Leaked-key kill switch:** reacts to AWS's own "your key was exposed" alert. It sets the key inactive, stops instances launched in the last hour, alerts you with undo commands, and follows up with a CloudTrail report of what the key did. [Details](docs/killswitch.md).
 
-## How it's tested
+**Stop leaks at the source:** [`guardrails/`](guardrails/) has a gitleaks pre-commit hook and a GitHub Actions workflow to copy into your own repos.
 
-331 unit tests with [moto](https://github.com/getmoto/moto) run on every push, along with ruff, `terraform validate`, `cfn-lint`, gitleaks and the IAM guard. The CloudFormation templates have tests that fail if their permissions drift away from the Terraform module's. I also ran each feature against a real test account: seeded zombies showing up in the digest, a `ttl=30m` instance getting stopped on schedule, the kill switch deactivating a canary user's key and stopping an instance across 17 regions in 19 seconds, and the cross-region forwarding test above.
+## Safe by design
 
-Not tested live yet: a real AWS Health leaked-key event (nobody can send those by hand), GuardDuty findings, and stopping RDS.
+Something with access to your AWS account has to earn your trust. These rules don't bend:
 
-## Cost
+- **It stops, never deletes.** It stops instances and deactivates keys, both reversible with one command. Deleting is always your call. ([ADR 0001](docs/decisions/0001-stop-not-delete.md))
+- **It starts in observe mode.** TTL only reports "would stop" until you switch it to `enforce`. The kill switch is the one exception and acts by default, because a leaked key gets abused faster than anyone reads an alert. ([ADR 0002](docs/decisions/0002-killswitch-enforce-default.md))
+- **Opting out is one tag.** Tag anything `tripwire=ignore` and it's never flagged or touched. The IAM policies enforce this too, so even a bug can't stop it.
+- **Least privilege, written down.** One role per Lambda, no wildcard actions, and CI fails if a `Delete`, `Terminate` or `Release` permission ever appears. Every permission and its reason: [docs/permissions.md](docs/permissions.md).
+- **Your account only.** No SaaS and no telemetry. Nothing leaves your account except the alerts you configure.
 
-It fits inside the AWS free tier at normal scale. The only paid piece is GuardDuty, which is optional; without it, the kill switch still reacts to AWS Health's leaked-key alerts, and those work on every account. Breakdown in [docs/configuration.md](docs/configuration.md#cost).
+## How it works
 
-## Stop leaks before they happen
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/architecture-dark.svg">
+  <img src="docs/images/architecture-light.svg" alt="How CloudTripwire works. Every day the sweep checks every region and reports zombie resources with their monthly cost and the fix command. Every hour the TTL timer warns, then stops expired EC2 and RDS instances in enforce mode. When AWS Health reports an exposed key, the kill switch sets the key inactive and stops new instances, and 20 minutes later an activity report shows what the key did, from CloudTrail. All alerts go to Slack, email or Telegram, each with a one-line undo command.">
+</picture>
 
-The kill switch is the last line of defence. [`guardrails/`](guardrails/) has a gitleaks pre-commit hook and a GitHub Actions workflow you can copy into your own repos so a key never gets pushed in the first place.
+Four small Python Lambdas (standard library and boto3 only) and a DynamoDB table for state and the action log. AWS only sends leaked-key alerts to us-east-1, so two small forwarding rules there pass them to your home region. Architecture and state layout: [docs/architecture.md](docs/architecture.md).
 
-## How I built it
+## How it compares
 
-I wrote this with Claude Code as a pair programmer. The design decisions, the approval for every change to AWS, and all the live testing were mine. [CLAUDE.md](CLAUDE.md) is the spec and working log we built from, if you want to see how it came together.
+| | Finds the resource | Acts on it | Leaked-key response | Where it runs | Cost |
+|---|---|---|---|---|---|
+| **AWS Budgets** | No: alerts on total spend | No | No | AWS | Free for basic alerts |
+| **AWS Trusted Advisor** | Yes, but free plans get only a subset of checks | No | No | AWS | Full checks need a paid support plan |
+| **aws-nuke** | n/a | **Deletes everything** in an account | No | Your machine | Free |
+| **Komiser** | Yes: multi-cloud inventory dashboard | No | No | You host it | Free (Elastic License 2.0) |
+| **CloudTripwire** | Yes, with a cost estimate | Stops or deactivates (reversible) | Yes: deactivate, stop, report | Your account | Free tier |
 
-## What's next
+These tools fit together. Keep AWS Budgets on as a backstop, and use aws-nuke when you really do want to wipe a sandbox. CloudTripwire covers the gap in between: finding the cause early and acting safely. *Comparison as of December 2026; corrections welcome in [Discussions](https://github.com/dev-95/cloudtripwire/discussions).*
 
-- Done in v0.2: one-click CloudFormation install, Slack alerts, and a follow-up report of what a leaked key did (from CloudTrail) about 20 minutes after the kill switch fires
-- Next: crash alarms on Telegram and Slack (today they only go to email)
-- Later: the same safety net for Azure
+## Cost to run
 
-If you install it, a star or a note in Discussions tells me someone's using it. There is no telemetry.
+It fits inside the AWS free tier at normal scale: about 10 minutes of Lambda time a day, a handful of DynamoDB writes, and a few alarms. The only paid piece is GuardDuty, which is optional. Without it, the kill switch still reacts to AWS Health's leaked-key alerts, which every account gets. [Breakdown](docs/configuration.md#cost).
+
+## FAQ
+
+<details>
+<summary><b>Will it delete my resources?</b></summary>
+
+No. Nothing in CloudTripwire can delete, terminate or release anything, and CI checks every IAM policy for it. The sweep only suggests a delete command for you to run.
+</details>
+
+<details>
+<summary><b>Does it work on the AWS Free plan?</b></summary>
+
+Yes. The sweep, TTL timers and the leaked-key kill switch all work. Only the optional GuardDuty trigger needs a paid plan.
+</details>
+
+<details>
+<summary><b>Can it see my data?</b></summary>
+
+It reads resource metadata only: sizes, tags, states and traffic totals. It never reads the contents of volumes, snapshots or databases, and nothing is sent anywhere except your own alerts.
+</details>
+
+<details>
+<summary><b>Can I use it in a work account?</b></summary>
+
+Yes, it's MIT licensed. Read [docs/permissions.md](docs/permissions.md) first, start with `mode = observe`, and tag anything critical `tripwire=ignore`.
+</details>
+
+<details>
+<summary><b>How do I remove it?</b></summary>
+
+Delete the stack(s) or run `terraform destroy`. Everything it created goes away; stopped instances stay stopped until you start them. [Uninstall steps](docs/cloudformation.md#uninstall).
+</details>
+
+## Roadmap
+
+- **Next:** crash alarms in Slack and Telegram too (today they only go to email).
+- **Ideas, open for discussion:** more detectors (idle RDS, unused network interfaces), GuardDuty findings from every region, and AWS Organizations support for scanning many accounts.
+
+Have an idea or a cost trap that bit you? Open a [Discussion](https://github.com/dev-95/cloudtripwire/discussions). The best detectors come from real surprise bills.
+
+## Contributing
+
+Contributions of every size are welcome: a new detector, a docs fix, a better alert message, or a bug report. Start with [CONTRIBUTING.md](CONTRIBUTING.md) and look for issues labelled [`good first issue`](https://github.com/dev-95/cloudtripwire/labels/good%20first%20issue). The test suite (331 tests, with AWS mocked by [moto](https://github.com/getmoto/moto)) runs in about 15 seconds, so you can work on it without an AWS account.
+
+Found a security problem? Please don't open a public issue. See [SECURITY.md](SECURITY.md).
+
+## The story
+
+While studying for AWS certs I kept seeing the same two stories on r/aws and r/AWSCertifications. Someone deletes the EC2 instance at the end of a tutorial and forgets the NAT gateway, and it bills until the invoice shows up. Or someone pushes an access key to GitHub, and within minutes there are crypto miners running in regions they've never opened. AWS Budgets tells you after the money is spent. I wanted something that finds the cause, deals with it safely, and runs in my own account.
+
+Building it taught me a lot. The first deploy failed to send a single Telegram message, four different ways. The release pipeline was refused by AWS because GitHub's sign-in token named my repo by its numeric IDs, not its name, and only CloudTrail could show me that. And every feature here was tested on a real AWS account before it shipped. The full story, including what broke: [docs/journey.md](docs/journey.md).
+
+I built this with Claude Code as a pair programmer. The design decisions, the approval for every change to AWS, and all the live testing were mine. [CLAUDE.md](CLAUDE.md) is the spec and working log.
 
 ## Docs
 
-[Configuration](docs/configuration.md) · [One-click install](docs/cloudformation.md) · [Architecture](docs/architecture.md) · [Permissions](docs/permissions.md) · [Detectors](docs/detectors.md) · [TTL rules](docs/ttl.md) · [Kill switch](docs/killswitch.md)
+[One-click install](docs/cloudformation.md) · [Configuration](docs/configuration.md) · [Architecture](docs/architecture.md) · [Permissions](docs/permissions.md) · [Detectors](docs/detectors.md) · [TTL rules](docs/ttl.md) · [Kill switch](docs/killswitch.md) · [Decisions](docs/decisions/)
 
-MIT licensed.
+## License
+
+[MIT](LICENSE). If you install it, a star or a hello in [Discussions](https://github.com/dev-95/cloudtripwire/discussions) tells me someone's using it. There is no telemetry, ever.

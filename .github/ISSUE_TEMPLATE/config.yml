@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Idea or new detector
+    url: https://github.com/dev-95/cloudtripwire/discussions/new?category=ideas
+    about: Suggest a cost trap to catch or a feature. Ideas start in Discussions.
+  - name: Question or help installing
+    url: https://github.com/dev-95/cloudtripwire/discussions/new?category=q-a
+    about: Ask in Discussions. Someone may have hit the same thing.
+  - name: Security vulnerability
+    url: https://github.com/dev-95/cloudtripwire/security/advisories/new
+    about: Report privately. Please don't open a public issue.
