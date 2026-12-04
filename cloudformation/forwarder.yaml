@@ -1,0 +1,79 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CloudTripwire kill switch forwarder. Deploy in us-east-1 only, and only if your
+  CloudTripwire home region isn't us-east-1: AWS Health sends exposed-key events to
+  us-east-1, and these rules forward them (and us-east-1 GuardDuty findings) to the
+  home region's default event bus. Mirrors the forward rules in terraform/eventbridge.tf.
+
+# IAM statements are YAML flow mappings on purpose (scripts/check_iam.py reads braces).
+
+Parameters:
+  HomeRegion:
+    Type: String
+    AllowedPattern: ^[a-z]{2}(-gov)?-[a-z]+-\d$
+    ConstraintDescription: must be a region code such as ca-central-1.
+    Description: The region where the main CloudTripwire stack runs (not us-east-1).
+
+Rules:
+  OnlyInUsEast1:
+    Assertions:
+      - Assert: !Equals [!Ref AWS::Region, us-east-1]
+        AssertDescription: Deploy this stack in us-east-1.
+      - Assert: !Not [!Equals [!Ref HomeRegion, us-east-1]]
+        AssertDescription: Not needed when the home region is us-east-1; the main stack covers it.
+
+Resources:
+  ForwardRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cloudtripwire-killswitch-forward
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: events.amazonaws.com }
+            Action: "sts:AssumeRole"
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+      Policies:
+        - PolicyName: cloudtripwire-killswitch-forward
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {
+                  Sid: ForwardToHomeBus,
+                  Effect: Allow,
+                  Action: ["events:PutEvents"],
+                  Resource: !Sub "arn:${AWS::Partition}:events:${HomeRegion}:${AWS::AccountId}:event-bus/default",
+                }
+
+  ForwardHealthRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: cloudtripwire-killswitch-forward-health
+      Description: !Sub "CloudTripwire kill switch: forward health events to ${HomeRegion}"
+      EventPattern:
+        source: [aws.health]
+        detail-type: [AWS Health Event]
+        detail: { eventTypeCode: [AWS_RISK_CREDENTIALS_EXPOSED] }
+      Targets:
+        - Id: home-bus
+          Arn: !Sub "arn:${AWS::Partition}:events:${HomeRegion}:${AWS::AccountId}:event-bus/default"
+          RoleArn: !GetAtt ForwardRole.Arn
+
+  ForwardGuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: cloudtripwire-killswitch-forward-guardduty
+      Description: !Sub "CloudTripwire kill switch: forward guardduty events to ${HomeRegion}"
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          type:
+            - prefix: "CryptoCurrency:EC2/"
+            - prefix: "UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration"
+      Targets:
+        - Id: home-bus
+          Arn: !Sub "arn:${AWS::Partition}:events:${HomeRegion}:${AWS::AccountId}:event-bus/default"
+          RoleArn: !GetAtt ForwardRole.Arn

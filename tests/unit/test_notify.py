@@ -300,10 +300,189 @@ def test_email_without_topic_arn_fails(channels):
     assert notify.send("hello", "s", cfg, ssm, sns) == {"email": False}
 
 
-def test_slack_not_available_yet(channels):
-    _, ssm, sns = channels
+# --- slack ---
 
-    assert notify.send("hello", "s", Config(channels=("slack",)), ssm, sns) == {"slack": False}
+# Kept short on purpose: a realistic-length path would trip gitleaks' slack-webhook rule.
+FAKE_WEBHOOK = "https://hooks.slack.com/services/TFAKE/BFAKE/fakeSlackSecret"
+
+
+@pytest.fixture
+def slack(channels):
+    cfg, ssm, sns = channels
+    ssm.put_parameter(Name=notify.SLACK_WEBHOOK_PARAM, Value=FAKE_WEBHOOK, Type="SecureString")
+    cfg = Config(
+        channels=("slack", "email"),
+        alert_email="a@b.co",
+        alert_topic_arn=cfg.alert_topic_arn,
+    )
+    return cfg, ssm, sns
+
+
+def test_send_slack_posts_escaped_text(slack, monkeypatch):
+    cfg, ssm, sns = slack
+    sent = []
+
+    def fake_urlopen(req, timeout):
+        sent.append((req, timeout))
+        return FakeResponse(b"ok")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    result = notify.send("a < b & c > d\nline 2", "s", cfg, ssm, sns)
+
+    assert result == {"slack": True, "email": True}
+    [(req, timeout)] = sent
+    assert timeout == 15
+    assert req.get_method() == "POST"
+    assert req.full_url == FAKE_WEBHOOK
+    assert json.loads(req.data) == {"text": "a &lt; b &amp; c &gt; d\nline 2"}
+
+
+def test_slack_webhook_value_is_trimmed(slack, monkeypatch):
+    cfg, ssm, sns = slack
+    ssm.put_parameter(
+        Name=notify.SLACK_WEBHOOK_PARAM,
+        Value=f"  {FAKE_WEBHOOK}\n",
+        Type="SecureString",
+        Overwrite=True,
+    )
+    urls = []
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda req, timeout: urls.append(req.full_url) or FakeResponse(b"ok"),
+    )
+
+    assert notify.send("hi", "s", cfg, ssm, sns)["slack"] is True
+    assert urls == [FAKE_WEBHOOK]
+
+
+@pytest.mark.parametrize("status,body", [(404, b"no_service"), (400, b"invalid_payload")])
+def test_slack_error_logs_code_never_url_and_email_still_sent(
+    slack, monkeypatch, caplog, status, body
+):
+    cfg, ssm, sns = slack
+    raise_on_urlopen(
+        monkeypatch,
+        urllib.error.HTTPError(FAKE_WEBHOOK, status, "err", {}, io.BytesIO(body)),
+    )
+    caplog.set_level(logging.DEBUG)
+
+    assert notify.send("hello", "s", cfg, ssm, sns) == {"slack": False, "email": True}
+
+    [event] = failure_events(caplog)
+    assert event == {
+        "event": "notify_failed",
+        "channel": "slack",
+        "error": "SlackError",
+        "status": status,
+        "description": body.decode(),
+    }
+    assert "fakeSlackSecret" not in caplog.text
+    assert "TFAKE" not in caplog.text
+
+
+def test_slack_error_with_odd_body_logs_status_only(slack, monkeypatch, caplog):
+    cfg, ssm, sns = slack
+    body = f"<html>oops {FAKE_WEBHOOK}</html>".encode()
+    raise_on_urlopen(
+        monkeypatch,
+        urllib.error.HTTPError(FAKE_WEBHOOK, 500, "e", {}, io.BytesIO(body)),
+    )
+
+    notify.send("hello", "s", cfg, ssm, sns)
+
+    [event] = failure_events(caplog)
+    assert event["status"] == 500
+    assert "description" not in event
+    assert "fakeSlackSecret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        urllib.error.URLError(f"bad {FAKE_WEBHOOK}"),
+        TimeoutError(f"timed out {FAKE_WEBHOOK}"),
+    ],
+)
+def test_slack_network_failure_never_leaks_url(slack, monkeypatch, caplog, error):
+    cfg, ssm, sns = slack
+    raise_on_urlopen(monkeypatch, error)
+    caplog.set_level(logging.DEBUG)
+
+    assert notify.send("hello", "s", cfg, ssm, sns) == {"slack": False, "email": True}
+    assert "fakeSlackSecret" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "value,reason",
+    [
+        ("REPLACE_ME", "still REPLACE_ME"),
+        (
+            "http://hooks.slack.com/services/T/B/x",
+            "is not a Slack incoming webhook URL",
+        ),
+        (
+            "https://example.com/services/T/B/fakeSlackSecret",
+            "is not a Slack incoming webhook URL",
+        ),
+        (
+            "https://hooks.slack.com.evil.example/x",
+            "is not a Slack incoming webhook URL",
+        ),
+    ],
+)
+def test_slack_bad_webhook_value_is_not_called_or_logged(slack, monkeypatch, caplog, value, reason):
+    cfg, ssm, sns = slack
+    ssm.put_parameter(
+        Name=notify.SLACK_WEBHOOK_PARAM,
+        Value=value,
+        Type="SecureString",
+        Overwrite=True,
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: pytest.fail("must not post"))
+
+    assert notify.send("hello", "s", cfg, ssm, sns) == {"slack": False, "email": True}
+
+    [event] = failure_events(caplog)
+    assert event["error"] == "SlackNotConfigured"
+    assert event["reason"] == f"Slack not configured: {notify.SLACK_WEBHOOK_PARAM} {reason}"
+    assert "fakeSlackSecret" not in caplog.text
+
+
+def test_slack_govslack_host_allowed(slack, monkeypatch):
+    cfg, ssm, sns = slack
+    gov = "https://hooks.slack-gov.com/services/T/B/fakeSlackSecret"
+    ssm.put_parameter(
+        Name=notify.SLACK_WEBHOOK_PARAM, Value=gov, Type="SecureString", Overwrite=True
+    )
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: FakeResponse(b"ok"))
+
+    assert notify.send("hi", "s", cfg, ssm, sns)["slack"] is True
+
+
+def test_all_three_channels_one_failing(slack, monkeypatch):
+    cfg, ssm, sns = slack
+    cfg = Config(
+        channels=("telegram", "slack", "email"),
+        alert_email="a@b.co",
+        alert_topic_arn=cfg.alert_topic_arn,
+    )
+
+    def urlopen(req, timeout):
+        if "hooks.slack.com" in req.full_url:
+            raise urllib.error.HTTPError(
+                req.full_url, 410, "gone", {}, io.BytesIO(b"no_active_hooks")
+            )
+        return FakeResponse(b'{"ok": true}')
+
+    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+
+    assert notify.send("hi", "s", cfg, ssm, sns) == {
+        "telegram": True,
+        "slack": False,
+        "email": True,
+    }
 
 
 def test_sns_subject_is_ascii_single_line_max_100():

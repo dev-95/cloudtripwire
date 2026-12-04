@@ -44,7 +44,7 @@ flowchart LR
         sweep --> db[("DynamoDB<br/>state + action log")]
         ttl --> db
         ks --> db
-        sweep & ttl & ks --> alerts["Telegram / email"]
+        sweep & ttl & ks --> alerts["Telegram / Slack / email"]
     end
 ```
 
@@ -52,7 +52,9 @@ AWS only sends leaked-key events to us-east-1, wherever you deploy. So the modul
 
 ## Try it
 
-You need Terraform 1.5+, the AWS CLI signed in to the account you want to protect, and a Telegram bot or an email address.
+**No Terraform?** Use the one-click CloudFormation install: pick your region in [docs/cloudformation.md](docs/cloudformation.md), click Launch, type your email, done. If your region isn't us-east-1, there's a second small stack for the leaked-key forwarding.
+
+**With Terraform:** you need Terraform 1.5+, the AWS CLI signed in to the account you want to protect, and a Telegram bot, a Slack webhook or an email address.
 
 ```hcl
 provider "aws" {
@@ -65,7 +67,7 @@ provider "aws" {
 }
 
 module "cloudtripwire" {
-  source = "github.com/dev-95/cloudtripwire//terraform?ref=v0.1.0"
+  source = "github.com/dev-95/cloudtripwire//terraform?ref=v0.2.0"
   providers = {
     aws           = aws
     aws.us_east_1 = aws.us_east_1
@@ -104,7 +106,7 @@ During the live kill switch test, the Telegram send took about 10 seconds, right
 
 ## How it's tested
 
-252 unit tests with [moto](https://github.com/getmoto/moto) run on every push, along with ruff, `terraform validate`, gitleaks and the IAM guard. I also ran each feature against a real test account: seeded zombies showing up in the digest, a `ttl=30m` instance getting stopped on schedule, the kill switch deactivating a canary user's key and stopping an instance across 17 regions in 19 seconds, and the cross-region forwarding test above.
+331 unit tests with [moto](https://github.com/getmoto/moto) run on every push, along with ruff, `terraform validate`, `cfn-lint`, gitleaks and the IAM guard. The CloudFormation templates have tests that fail if their permissions drift away from the Terraform module's. I also ran each feature against a real test account: seeded zombies showing up in the digest, a `ttl=30m` instance getting stopped on schedule, the kill switch deactivating a canary user's key and stopping an instance across 17 regions in 19 seconds, and the cross-region forwarding test above.
 
 Not tested live yet: a real AWS Health leaked-key event (nobody can send those by hand), GuardDuty findings, and stopping RDS.
 
@@ -122,13 +124,14 @@ I wrote this with Claude Code as a pair programmer. The design decisions, the ap
 
 ## What's next
 
-- v0.2: one-click CloudFormation install, Slack alerts, crash alarms on Telegram (today they only go to email)
+- Done in v0.2: one-click CloudFormation install, Slack alerts, and a follow-up report of what a leaked key did (from CloudTrail) about 20 minutes after the kill switch fires
+- Next: crash alarms on Telegram and Slack (today they only go to email)
 - Later: the same safety net for Azure
 
 If you install it, a star or a note in Discussions tells me someone's using it. There is no telemetry.
 
 ## Docs
 
-[Configuration](docs/configuration.md) · [Architecture](docs/architecture.md) · [Permissions](docs/permissions.md) · [Detectors](docs/detectors.md) · [TTL rules](docs/ttl.md) · [Kill switch](docs/killswitch.md)
+[Configuration](docs/configuration.md) · [One-click install](docs/cloudformation.md) · [Architecture](docs/architecture.md) · [Permissions](docs/permissions.md) · [Detectors](docs/detectors.md) · [TTL rules](docs/ttl.md) · [Kill switch](docs/killswitch.md)
 
 MIT licensed.

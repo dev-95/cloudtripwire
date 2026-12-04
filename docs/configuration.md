@@ -6,7 +6,7 @@ Full install steps, every variable, cost, FAQ and uninstall. Back to the
 ## Install (Terraform, about 2 minutes)
 
 You need Terraform 1.5+, the AWS CLI signed in to the account you want to protect, and
-a Telegram bot (or just email).
+a Telegram bot, a Slack incoming webhook, or just an email address.
 
 **1. Add the module.** Create `main.tf` in an empty folder:
 
@@ -54,7 +54,7 @@ terraform apply
 
 Confirm the subscription email AWS sends to `alert_email`.
 
-**3. Store your Telegram secrets** (skip if you only use email). Create a bot with
+**3. Store your Telegram or Slack secrets** (skip if you only use email). Create a bot with
 [@BotFather](https://t.me/BotFather) to get its token, send your bot any message,
 then open `https://api.telegram.org/bot<token>/getUpdates` and copy `"chat":{"id":...}`.
 Run the two PowerShell lines in the `ssm_setup_commands` output, one at a time; each
@@ -66,6 +66,20 @@ lines is:
 read -rs t; aws ssm put-parameter --type SecureString --overwrite --region <home-region> --name /cloudtripwire/telegram_bot_token --value="$t"; unset t
 read -rs t; aws ssm put-parameter --type SecureString --overwrite --region <home-region> --name /cloudtripwire/telegram_chat_id --value="$t"; unset t
 ```
+
+**Slack** (if `channels` includes `slack`): in Slack, create an app at
+[api.slack.com/apps](https://api.slack.com/apps), turn on **Incoming Webhooks**, add a
+webhook to the channel you want, and copy its URL (`https://hooks.slack.com/services/...`).
+The `ssm_setup_commands` output has a line for it; in bash:
+
+```bash
+read -rs t; aws ssm put-parameter --type SecureString --overwrite --region <home-region> --name /cloudtripwire/slack_webhook_url --value="$t"; unset t
+```
+
+Use AWS CLI v2: v1 tries to download a `--value` that starts with `https://` instead
+of storing it. Anyone with the webhook URL can post to that channel, so it's stored as a
+SecureString and never logged; CloudTripwire only posts to `hooks.slack.com` (or
+`hooks.slack-gov.com`) URLs.
 
 **4. Try it.** Run the sweep now instead of waiting for tomorrow:
 
@@ -95,7 +109,7 @@ All are Terraform variables on the module.
 | `killswitch_lookback_minutes` | `60` | Instances launched this recently get stopped by the kill switch |
 | `report_delay_minutes` | `20` | Minutes after the kill switch before the activity report reads CloudTrail (events take 5–15 min to appear) |
 | `report_lookback_hours` | `24` | How far back the activity report looks, 1–2160 (90 days, the CloudTrail Event history limit) |
-| `channels` | `["telegram"]` | Any of `telegram`, `email` |
+| `channels` | `["telegram"]` | Any of `telegram`, `slack`, `email` |
 | `alert_email` | `""` | Email for alerts and crash alarms (you must confirm the subscription) |
 | `cli_profile` | `""` | Adds `--profile` to the `ssm_setup_commands` output |
 | `tags` | `{}` | Tags for every CloudTripwire resource |

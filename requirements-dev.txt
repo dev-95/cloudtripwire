@@ -1,5 +1,6 @@
 boto3
 botocore[crt]  # needed for `aws login` credentials in scripts/; Lambdas don't use it
+cfn-lint  # validates cloudformation/ (CI + release); also brings PyYAML for the template tests
 moto[all]
 pre-commit
 pytest

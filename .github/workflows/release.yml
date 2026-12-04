@@ -1,8 +1,12 @@
 # On a v* tag: test, zip the Lambda package (src/tripwire, the same code Terraform
-# deploys) and attach it with a SHA-256 file to the GitHub release.
-# Terraform users don't need the zip (the module builds its own); it is for anyone
-# deploying another way. From v0.2, also attach cloudformation/cloudtripwire.yaml
-# (the folder doesn't exist until then).
+# deploys), attach it with the CloudFormation templates and a SHA-256 file to the GitHub
+# release, and upload the zip + templates to the public per-region buckets that the
+# one-click CloudFormation install reads (Lambda code must be in the stack's region).
+# Terraform users don't need the zip (the module builds its own).
+#
+# AWS access: GitHub OIDC, no stored keys. The role and buckets come from infra/release/
+# (maintainer-only); set its release_role_arn output as the RELEASE_ROLE_ARN repository
+# variable. Without it, the S3 upload is skipped and the GitHub release still happens.
 
 name: Release
 
@@ -12,6 +16,12 @@ on:
 
 permissions:
   contents: write # create the release and upload assets
+  id-token: write # GitHub OIDC token for the AWS release role
+
+env:
+  # Must match infra/release/main.tf (buckets) and the README one-click table.
+  RELEASE_BUCKET_PREFIX: cloudtripwire-artifacts
+  RELEASE_REGIONS: us-east-1 us-east-2 us-west-2 ca-central-1 eu-west-1 eu-central-1 ap-south-1 ap-southeast-1
 
 jobs:
   release:
@@ -28,22 +38,49 @@ jobs:
         run: |
           ruff check
           python -m pytest
-      - name: Build the Lambda package
+          cfn-lint cloudformation/*.yaml
+      - name: Build the Lambda package and versioned templates
         run: |
           zipname="cloudtripwire-lambda-${GITHUB_REF_NAME}.zip"
           # tripwire/ at the zip root, so handlers are tripwire.<lambda>.handler.handler
           (cd src && zip -r -X "../${zipname}" tripwire -x '*/__pycache__/*' '*.pyc')
           unzip -l "$zipname"
-          sha256sum "$zipname" > SHA256SUMS
+          # The template's CodeKey default points at this release's zip.
+          mkdir dist
+          sed "s|releases/0.0.0-dev/|releases/${GITHUB_REF_NAME}/|" \
+            cloudformation/cloudtripwire.yaml > dist/cloudtripwire.yaml
+          grep -q "releases/${GITHUB_REF_NAME}/cloudtripwire-lambda.zip" dist/cloudtripwire.yaml
+          cp cloudformation/forwarder.yaml dist/forwarder.yaml
+          cp "$zipname" dist/cloudtripwire-lambda.zip
+          sha256sum "$zipname" dist/cloudtripwire.yaml dist/forwarder.yaml > SHA256SUMS
           echo "ZIPNAME=${zipname}" >> "$GITHUB_ENV"
+      - name: AWS credentials (OIDC)
+        if: vars.RELEASE_ROLE_ARN != ''
+        uses: aws-actions/configure-aws-credentials@v6.3.0
+        with:
+          role-to-assume: ${{ vars.RELEASE_ROLE_ARN }}
+          aws-region: us-east-1
+      - name: Upload to the per-region buckets
+        if: vars.RELEASE_ROLE_ARN != ''
+        run: |
+          for region in $RELEASE_REGIONS; do
+            bucket="${RELEASE_BUCKET_PREFIX}-${region}"
+            for prefix in "releases/${GITHUB_REF_NAME}" latest; do
+              for f in cloudtripwire-lambda.zip cloudtripwire.yaml forwarder.yaml; do
+                aws s3 cp "dist/$f" "s3://${bucket}/${prefix}/$f" --region "$region" --only-show-errors
+              done
+            done
+            echo "uploaded to ${bucket}"
+          done
       - name: Attach to the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          assets=("$ZIPNAME" dist/cloudtripwire.yaml dist/forwarder.yaml SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$ZIPNAME" SHA256SUMS --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "$ZIPNAME" SHA256SUMS \
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
               --title "CloudTripwire $GITHUB_REF_NAME" --generate-notes --verify-tag
           fi

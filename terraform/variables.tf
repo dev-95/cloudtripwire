@@ -137,13 +137,13 @@ variable "report_lookback_hours" {
 }
 
 variable "channels" {
-  description = "Alert channels: any of \"telegram\", \"email\". Slack arrives in v0.2."
+  description = "Alert channels: any of \"telegram\", \"slack\", \"email\"."
   type        = list(string)
   default     = ["telegram"]
 
   validation {
-    condition     = length(var.channels) > 0 && alltrue([for c in var.channels : contains(["telegram", "email"], c)])
-    error_message = "channels must be a non-empty list of \"telegram\" and/or \"email\" (\"slack\" is not available until v0.2)."
+    condition     = length(var.channels) > 0 && alltrue([for c in var.channels : contains(["telegram", "slack", "email"], c)])
+    error_message = "channels must be a non-empty list of \"telegram\", \"slack\" and/or \"email\"."
   }
 }
 

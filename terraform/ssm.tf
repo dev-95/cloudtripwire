@@ -15,6 +15,20 @@ resource "aws_ssm_parameter" "telegram_bot_token" {
   }
 }
 
+resource "aws_ssm_parameter" "slack_webhook_url" {
+  count = local.slack ? 1 : 0
+
+  name        = "${local.ssm_prefix}/slack_webhook_url"
+  description = "CloudTripwire Slack incoming webhook URL (set manually)"
+  type        = "SecureString"
+  value       = "REPLACE_ME"
+  tags        = var.tags
+
+  lifecycle {
+    ignore_changes = [value]
+  }
+}
+
 resource "aws_ssm_parameter" "telegram_chat_id" {
   count = local.telegram ? 1 : 0
 

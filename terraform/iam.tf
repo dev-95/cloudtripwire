@@ -232,12 +232,12 @@ data "aws_iam_policy_document" "killswitch" {
     resources = ["${aws_cloudwatch_log_group.killswitch.arn}:*"]
   }
 
-  # Exactly the two parameters notify.py reads (they only exist with the telegram channel).
+  # Exactly the parameters notify.py reads (each only exists with its channel).
   statement {
     sid     = "ReadSecrets"
     actions = ["ssm:GetParameter"]
     resources = [
-      for p in ["telegram_bot_token", "telegram_chat_id"] :
+      for p in local.notify_secrets :
       "arn:${local.partition}:ssm:${local.region}:${local.account_id}:parameter${local.ssm_prefix}/${p}"
     ]
   }
@@ -308,7 +308,7 @@ data "aws_iam_policy_document" "report" {
     sid     = "ReadSecrets"
     actions = ["ssm:GetParameter"]
     resources = [
-      for p in ["telegram_bot_token", "telegram_chat_id"] :
+      for p in local.notify_secrets :
       "arn:${local.partition}:ssm:${local.region}:${local.account_id}:parameter${local.ssm_prefix}/${p}"
     ]
   }

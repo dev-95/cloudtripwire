@@ -1,0 +1,761 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  CloudTripwire: zombie sweep, TTL timers, leaked-key kill switch and activity report,
+  running entirely in your own account. Stop, never delete. Mirrors the Terraform module
+  in terraform/. https://github.com/dev-95/cloudtripwire
+
+# One-click install: deploy this stack in your home region. If the home region isn't
+# us-east-1, also deploy cloudformation/forwarder.yaml in us-east-1 (AWS Health sends
+# exposed-key events there only). Two stacks instead of a StackSet: a StackSet needs
+# admin/execution roles set up first, which is too much for a 2-minute install
+# (decided 2026-12-04).
+#
+# IAM statements are YAML flow mappings ({ ... }) on purpose: scripts/check_iam.py reads
+# statements by their braces, and tests/unit/test_cloudformation.py checks it sees them all.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: Alerts }
+        Parameters: [Channels, AlertEmail]
+      - Label: { default: Modes }
+        Parameters: [Mode, KillswitchMode, LabMode, LabGraceHours]
+      - Label: { default: Schedules and thresholds }
+        Parameters:
+          - Regions
+          - SweepSchedule
+          - TtlSchedule
+          - SnapshotMaxAgeDays
+          - StoppedInstanceDays
+          - NatIdleDays
+          - KillswitchLookbackMinutes
+          - ReportDelayMinutes
+          - ReportLookbackHours
+      - Label: { default: Lambda code (leave as is) }
+        Parameters: [CodeBucket, CodeKey]
+
+Parameters:
+  Channels:
+    Type: CommaDelimitedList
+    Default: email
+    Description: >-
+      Alert channels, comma separated: any of telegram, slack, email. Telegram and Slack
+      need their secrets in SSM after install (see the stack outputs).
+  AlertEmail:
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^[^@\s]+@[^@\s]+\.[^@\s]+$
+    ConstraintDescription: must be empty or an email address.
+    Description: >-
+      Email for alerts and crash alarms (AWS sends a confirmation link you must click).
+      Required with the email channel; recommended always, since crash alarms only email.
+  Mode:
+    Type: String
+    Default: observe
+    AllowedValues: [observe, enforce]
+    Description: TTL actions. observe only reports; enforce stops expired EC2/RDS. The sweep never changes anything.
+  KillswitchMode:
+    Type: String
+    Default: enforce
+    AllowedValues: [observe, enforce]
+    Description: Kill switch. enforce (default) sets a leaked key Inactive and stops instances launched in the lookback window; both are reversible.
+  LabMode:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Treat running EC2/RDS with no ttl tag as expired after LabGraceHours. For dedicated learning accounts.
+  LabGraceHours:
+    Type: Number
+    Default: 24
+    MinValue: 1
+    Description: Lab mode grace period, in hours.
+  Regions:
+    Type: CommaDelimitedList
+    Default: ""
+    Description: Limit scanning to these regions, comma separated. Empty = every enabled region.
+  SweepSchedule:
+    Type: String
+    Default: cron(0 13 * * ? *)
+    Description: When the daily zombie digest runs (EventBridge schedule expression, UTC).
+  TtlSchedule:
+    Type: String
+    Default: rate(1 hour)
+    Description: How often TTL tags are checked.
+  SnapshotMaxAgeDays:
+    Type: Number
+    Default: 90
+    MinValue: 1
+    Description: Snapshots older than this are flagged.
+  StoppedInstanceDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    Description: Instances stopped longer than this are flagged.
+  NatIdleDays:
+    Type: Number
+    Default: 7
+    MinValue: 1
+    Description: NAT gateway traffic lookback, in days.
+  KillswitchLookbackMinutes:
+    Type: Number
+    Default: 60
+    MinValue: 1
+    Description: Instances launched within this many minutes of a leak alert get stopped.
+  ReportDelayMinutes:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Delay before the leaked-key activity report reads CloudTrail (events take 5-15 min to appear).
+  ReportLookbackHours:
+    Type: Number
+    Default: 24
+    MinValue: 1
+    MaxValue: 2160
+    Description: How far back the activity report looks in CloudTrail Event history (max 2160 = 90 days).
+  CodeBucket:
+    Type: String
+    Default: ""
+    Description: >-
+      Leave empty to use the public CloudTripwire bucket for this region
+      (cloudtripwire-artifacts-<region>). Outside the supported regions, upload the release
+      zip to your own bucket in this region and name it here.
+  CodeKey:
+    Type: String
+    Default: releases/0.0.0-dev/cloudtripwire-lambda.zip
+    Description: S3 key of the Lambda zip. The release workflow sets this to the released version.
+
+Rules:
+  KnownChannels:
+    Assertions:
+      - Assert: !EachMemberIn [!Ref Channels, [telegram, slack, email]]
+        AssertDescription: Channels must only list telegram, slack and/or email.
+  EmailNeedsAddress:
+    RuleCondition: !Contains [!Ref Channels, email]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref AlertEmail, ""]]
+        AssertDescription: AlertEmail is required when Channels includes email.
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref AlertEmail, ""]]
+  HasCodeBucket: !Not [!Equals [!Ref CodeBucket, ""]]
+
+Resources:
+  # --- Shared state and alerts ---
+
+  # Findings, action log, alert-once markers (layout: docs/architecture.md). No PITR: it
+  # costs money and the table only holds rebuildable history.
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      TableName: cloudtripwire-state
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: cloudtripwire-alerts
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      TopicArn: !Ref AlertsTopic
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+
+  # The kill switch creates one-time report schedules here (killswitch.handler.REPORT_SCHEDULE_GROUP).
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: cloudtripwire
+
+  # --- Log groups (created before the Lambdas, so Lambda never makes one without retention) ---
+
+  SweepLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties: { LogGroupName: /aws/lambda/cloudtripwire-sweep, RetentionInDays: 30 }
+
+  TtlLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties: { LogGroupName: /aws/lambda/cloudtripwire-ttl, RetentionInDays: 30 }
+
+  KillswitchLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties: { LogGroupName: /aws/lambda/cloudtripwire-killswitch, RetentionInDays: 30 }
+
+  ReportLogGroup:
+    Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties: { LogGroupName: /aws/lambda/cloudtripwire-report, RetentionInDays: 30 }
+
+  # --- IAM: one role per Lambda, least privilege (docs/permissions.md) ---
+  # No Delete*/Terminate*/Release* and no wildcard actions (CI: scripts/check_iam.py).
+
+  SweepRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cloudtripwire-sweep
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: "sts:AssumeRole" }
+      Policies:
+        - PolicyName: cloudtripwire-sweep
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Describe/List/Get-metric calls have no resource-level permissions; all read-only.
+              - {
+                  Sid: ReadOnlyDiscovery,
+                  Effect: Allow,
+                  Action:
+                    [
+                      "ec2:DescribeRegions",
+                      "ec2:DescribeVolumes",
+                      "ec2:DescribeAddresses",
+                      "ec2:DescribeNatGateways",
+                      "ec2:DescribeSnapshots",
+                      "ec2:DescribeImages",
+                      "ec2:DescribeInstances",
+                      "elasticloadbalancing:DescribeLoadBalancers",
+                      "elasticloadbalancing:DescribeTargetGroups",
+                      "elasticloadbalancing:DescribeTargetHealth",
+                      "elasticloadbalancing:DescribeTags",
+                      "cloudwatch:GetMetricStatistics",
+                    ],
+                  Resource: "*",
+                }
+              - {
+                  Sid: OwnLogs,
+                  Effect: Allow,
+                  Action: ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  Resource: !GetAtt SweepLogGroup.Arn,
+                }
+              - {
+                  Sid: ReadSecrets,
+                  Effect: Allow,
+                  Action: ["ssm:GetParameter"],
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/*",
+                }
+              - {
+                  Sid: StateTable,
+                  Effect: Allow,
+                  Action: ["dynamodb:UpdateItem", "dynamodb:Scan"],
+                  Resource: !GetAtt StateTable.Arn,
+                }
+              - { Sid: PublishAlerts, Effect: Allow, Action: ["sns:Publish"], Resource: !Ref AlertsTopic }
+
+  TtlRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cloudtripwire-ttl
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: "sts:AssumeRole" }
+      Policies:
+        - PolicyName: cloudtripwire-ttl
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # rds:DescribeDBInstances returns TagList, so no rds:ListTagsForResource.
+              - {
+                  Sid: ReadOnlyDiscovery,
+                  Effect: Allow,
+                  Action: ["ec2:DescribeRegions", "ec2:DescribeInstances", "rds:DescribeDBInstances"],
+                  Resource: "*",
+                }
+              # IAM itself refuses to touch tripwire=ignore resources, on top of the code check.
+              - {
+                  Sid: StopUnlessIgnored,
+                  Effect: Allow,
+                  Action: ["ec2:StopInstances", "rds:StopDBInstance"],
+                  Resource:
+                    [
+                      !Sub "arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*",
+                      !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:db:*",
+                    ],
+                  Condition: { StringNotEqualsIgnoreCase: { "aws:ResourceTag/tripwire": ignore } },
+                }
+              # Only the tripwire:stopped-at tag. Null: ForAllValues is true for no keys.
+              - {
+                  Sid: TagStoppedAtUnlessIgnored,
+                  Effect: Allow,
+                  Action: ["ec2:CreateTags", "rds:AddTagsToResource"],
+                  Resource:
+                    [
+                      !Sub "arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*",
+                      !Sub "arn:${AWS::Partition}:rds:*:${AWS::AccountId}:db:*",
+                    ],
+                  Condition:
+                    {
+                      StringNotEqualsIgnoreCase: { "aws:ResourceTag/tripwire": ignore },
+                      "ForAllValues:StringEquals": { "aws:TagKeys": ["tripwire:stopped-at"] },
+                      "Null": { "aws:TagKeys": "false" },
+                    },
+                }
+              - {
+                  Sid: OwnLogs,
+                  Effect: Allow,
+                  Action: ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  Resource: !GetAtt TtlLogGroup.Arn,
+                }
+              - {
+                  Sid: ReadSecrets,
+                  Effect: Allow,
+                  Action: ["ssm:GetParameter"],
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/*",
+                }
+              - { Sid: StateTable, Effect: Allow, Action: ["dynamodb:PutItem"], Resource: !GetAtt StateTable.Arn }
+              - { Sid: PublishAlerts, Effect: Allow, Action: ["sns:Publish"], Resource: !Ref AlertsTopic }
+
+  KillswitchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cloudtripwire-killswitch
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: "sts:AssumeRole" }
+      Policies:
+        - PolicyName: cloudtripwire-killswitch
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {
+                  Sid: ReadOnlyDiscovery,
+                  Effect: Allow,
+                  Action: ["ec2:DescribeRegions", "ec2:DescribeInstances"],
+                  Resource: "*",
+                }
+              # Find the key's user (Health events don't name it), then set the key Inactive.
+              - {
+                  Sid: DeactivateLeakedKey,
+                  Effect: Allow,
+                  Action: ["iam:GetAccessKeyLastUsed", "iam:UpdateAccessKey"],
+                  Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/*",
+                }
+              - {
+                  Sid: StopUnlessIgnored,
+                  Effect: Allow,
+                  Action: ["ec2:StopInstances"],
+                  Resource: !Sub "arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*",
+                  Condition: { StringNotEqualsIgnoreCase: { "aws:ResourceTag/tripwire": ignore } },
+                }
+              - {
+                  Sid: TagQuarantinedUnlessIgnored,
+                  Effect: Allow,
+                  Action: ["ec2:CreateTags"],
+                  Resource: !Sub "arn:${AWS::Partition}:ec2:*:${AWS::AccountId}:instance/*",
+                  Condition:
+                    {
+                      StringNotEqualsIgnoreCase: { "aws:ResourceTag/tripwire": ignore },
+                      "ForAllValues:StringEquals": { "aws:TagKeys": ["tripwire:quarantined"] },
+                      "Null": { "aws:TagKeys": "false" },
+                    },
+                }
+              - {
+                  Sid: OwnLogs,
+                  Effect: Allow,
+                  Action: ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  Resource: !GetAtt KillswitchLogGroup.Arn,
+                }
+              # Exactly the parameters notify.py reads.
+              - {
+                  Sid: ReadSecrets,
+                  Effect: Allow,
+                  Action: ["ssm:GetParameter"],
+                  Resource:
+                    [
+                      !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/telegram_bot_token",
+                      !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/telegram_chat_id",
+                      !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/slack_webhook_url",
+                    ],
+                }
+              - { Sid: StateTable, Effect: Allow, Action: ["dynamodb:PutItem"], Resource: !GetAtt StateTable.Arn }
+              - { Sid: PublishAlerts, Effect: Allow, Action: ["sns:Publish"], Resource: !Ref AlertsTopic }
+              # One-time report schedule. No Delete: ActionAfterCompletion=DELETE removes it.
+              - {
+                  Sid: ScheduleReport,
+                  Effect: Allow,
+                  Action: ["scheduler:CreateSchedule"],
+                  Resource: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/cloudtripwire/cloudtripwire-report-*",
+                }
+              # Only the scheduler role, only to EventBridge Scheduler.
+              - {
+                  Sid: PassSchedulerRole,
+                  Effect: Allow,
+                  Action: ["iam:PassRole"],
+                  Resource: !GetAtt SchedulerRole.Arn,
+                  Condition: { StringEquals: { "iam:PassedToService": scheduler.amazonaws.com } },
+                }
+
+  ReportRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cloudtripwire-report
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: "sts:AssumeRole" }
+      Policies:
+        - PolicyName: cloudtripwire-report
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {
+                  Sid: ReadOnlyDiscovery,
+                  Effect: Allow,
+                  Action: ["ec2:DescribeRegions", "cloudtrail:LookupEvents"],
+                  Resource: "*",
+                }
+              - {
+                  Sid: OwnLogs,
+                  Effect: Allow,
+                  Action: ["logs:CreateLogStream", "logs:PutLogEvents"],
+                  Resource: !GetAtt ReportLogGroup.Arn,
+                }
+              - {
+                  Sid: ReadSecrets,
+                  Effect: Allow,
+                  Action: ["ssm:GetParameter"],
+                  Resource:
+                    [
+                      !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/telegram_bot_token",
+                      !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/telegram_chat_id",
+                      !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/cloudtripwire/slack_webhook_url",
+                    ],
+                }
+              - { Sid: StateTable, Effect: Allow, Action: ["dynamodb:PutItem"], Resource: !GetAtt StateTable.Arn }
+              - { Sid: PublishAlerts, Effect: Allow, Action: ["sns:Publish"], Resource: !Ref AlertsTopic }
+
+  # Assumed by EventBridge Scheduler to run the report. Confused-deputy guard: this
+  # account and this schedule group only.
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: cloudtripwire-scheduler
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: "sts:AssumeRole"
+            Condition:
+              StringEquals: { "aws:SourceAccount": !Ref AWS::AccountId }
+              ArnEquals: { "aws:SourceArn": !GetAtt ScheduleGroup.Arn }
+      Policies:
+        - PolicyName: cloudtripwire-scheduler
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - {
+                  Sid: InvokeReport,
+                  Effect: Allow,
+                  Action: ["lambda:InvokeFunction"],
+                  Resource: !GetAtt ReportFunction.Arn,
+                }
+
+  # --- Lambdas: one zip (src/tripwire), Python 3.12, stdlib + boto3 only ---
+
+  SweepFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: SweepLogGroup
+    Properties:
+      FunctionName: cloudtripwire-sweep
+      Description: CloudTripwire daily zombie sweep
+      Role: !GetAtt SweepRole.Arn
+      Runtime: python3.12
+      Handler: tripwire.sweep.handler.handler
+      Code:
+        S3Bucket: !If [HasCodeBucket, !Ref CodeBucket, !Sub "cloudtripwire-artifacts-${AWS::Region}"]
+        S3Key: !Ref CodeKey
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          MODE: !Ref Mode
+          REGIONS: !Join [",", !Ref Regions]
+          SNAPSHOT_MAX_AGE_DAYS: !Ref SnapshotMaxAgeDays
+          STOPPED_INSTANCE_DAYS: !Ref StoppedInstanceDays
+          NAT_IDLE_DAYS: !Ref NatIdleDays
+          CHANNELS: !Join [",", !Ref Channels]
+          ALERT_EMAIL: !Ref AlertEmail
+          STATE_TABLE: !Ref StateTable
+          ALERT_TOPIC_ARN: !Ref AlertsTopic
+
+  TtlFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: TtlLogGroup
+    Properties:
+      FunctionName: cloudtripwire-ttl
+      Description: CloudTripwire hourly TTL enforcement
+      Role: !GetAtt TtlRole.Arn
+      Runtime: python3.12
+      Handler: tripwire.ttl.handler.handler
+      Code:
+        S3Bucket: !If [HasCodeBucket, !Ref CodeBucket, !Sub "cloudtripwire-artifacts-${AWS::Region}"]
+        S3Key: !Ref CodeKey
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          MODE: !Ref Mode
+          REGIONS: !Join [",", !Ref Regions]
+          LAB_MODE: !Ref LabMode
+          LAB_GRACE_HOURS: !Ref LabGraceHours
+          CHANNELS: !Join [",", !Ref Channels]
+          ALERT_EMAIL: !Ref AlertEmail
+          STATE_TABLE: !Ref StateTable
+          ALERT_TOPIC_ARN: !Ref AlertsTopic
+
+  KillswitchFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: KillswitchLogGroup
+    Properties:
+      FunctionName: cloudtripwire-killswitch
+      Description: CloudTripwire leaked-key kill switch
+      Role: !GetAtt KillswitchRole.Arn
+      Runtime: python3.12
+      Handler: tripwire.killswitch.handler.handler
+      Code:
+        S3Bucket: !If [HasCodeBucket, !Ref CodeBucket, !Sub "cloudtripwire-artifacts-${AWS::Region}"]
+        S3Key: !Ref CodeKey
+      Timeout: 300
+      MemorySize: 256
+      Environment:
+        Variables:
+          KILLSWITCH_MODE: !Ref KillswitchMode
+          KILLSWITCH_LOOKBACK_MINUTES: !Ref KillswitchLookbackMinutes
+          REPORT_DELAY_MINUTES: !Ref ReportDelayMinutes
+          REPORT_FUNCTION_ARN: !GetAtt ReportFunction.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerRole.Arn
+          REGIONS: !Join [",", !Ref Regions]
+          CHANNELS: !Join [",", !Ref Channels]
+          ALERT_EMAIL: !Ref AlertEmail
+          STATE_TABLE: !Ref StateTable
+          ALERT_TOPIC_ARN: !Ref AlertsTopic
+
+  # 600 s: LookupEvents allows 2 requests/s per region; the handler keeps a 60 s reserve.
+  ReportFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: ReportLogGroup
+    Properties:
+      FunctionName: cloudtripwire-report
+      Description: CloudTripwire leaked-key activity report (CloudTrail)
+      Role: !GetAtt ReportRole.Arn
+      Runtime: python3.12
+      Handler: tripwire.report.handler.handler
+      Code:
+        S3Bucket: !If [HasCodeBucket, !Ref CodeBucket, !Sub "cloudtripwire-artifacts-${AWS::Region}"]
+        S3Key: !Ref CodeKey
+      Timeout: 600
+      MemorySize: 256
+      Environment:
+        Variables:
+          REPORT_LOOKBACK_HOURS: !Ref ReportLookbackHours
+          REGIONS: !Join [",", !Ref Regions]
+          CHANNELS: !Join [",", !Ref Channels]
+          ALERT_EMAIL: !Ref AlertEmail
+          STATE_TABLE: !Ref StateTable
+          ALERT_TOPIC_ARN: !Ref AlertsTopic
+
+  # Scheduler invokes the report asynchronously; Lambda's 2 default async retries could
+  # send a duplicate report, so none (the report-errors alarm covers failures).
+  ReportInvokeConfig:
+    Type: AWS::Lambda::EventInvokeConfig
+    Properties:
+      FunctionName: !Ref ReportFunction
+      Qualifier: $LATEST
+      MaximumRetryAttempts: 0
+
+  # --- Schedules ---
+
+  SweepRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: cloudtripwire-sweep
+      Description: CloudTripwire daily zombie sweep
+      ScheduleExpression: !Ref SweepSchedule
+      Targets:
+        - { Id: sweep, Arn: !GetAtt SweepFunction.Arn }
+
+  SweepPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref SweepFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SweepRule.Arn
+
+  TtlRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: cloudtripwire-ttl
+      Description: CloudTripwire TTL enforcement
+      ScheduleExpression: !Ref TtlSchedule
+      Targets:
+        - { Id: ttl, Arn: !GetAtt TtlFunction.Arn }
+
+  TtlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref TtlFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt TtlRule.Arn
+
+  # --- Kill switch rules (home region; us-east-1 events arrive via forwarder.yaml) ---
+  # Event shapes: docs/killswitch.md.
+
+  KillswitchHealthRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: cloudtripwire-killswitch-health
+      Description: "CloudTripwire kill switch: health events"
+      EventPattern:
+        source: [aws.health]
+        detail-type: [AWS Health Event]
+        detail: { eventTypeCode: [AWS_RISK_CREDENTIALS_EXPOSED] }
+      Targets:
+        - { Id: killswitch, Arn: !GetAtt KillswitchFunction.Arn }
+
+  KillswitchHealthPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref KillswitchFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt KillswitchHealthRule.Arn
+
+  KillswitchGuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: cloudtripwire-killswitch-guardduty
+      Description: "CloudTripwire kill switch: guardduty events"
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          type:
+            - prefix: "CryptoCurrency:EC2/"
+            - prefix: "UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration"
+      Targets:
+        - { Id: killswitch, Arn: !GetAtt KillswitchFunction.Arn }
+
+  KillswitchGuardDutyPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref KillswitchFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt KillswitchGuardDutyRule.Arn
+
+  # --- Crash alarms (email only: SNS) ---
+
+  SweepErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cloudtripwire-sweep-errors
+      AlarmDescription: CloudTripwire sweep Lambda failed. Check its CloudWatch logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref SweepFunction }]
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  TtlErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cloudtripwire-ttl-errors
+      AlarmDescription: CloudTripwire TTL Lambda failed. Check its CloudWatch logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref TtlFunction }]
+      Statistic: Sum
+      Period: 86400
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  KillswitchErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cloudtripwire-killswitch-errors
+      AlarmDescription: CloudTripwire kill switch Lambda failed. Check its CloudWatch logs now.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref KillswitchFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  ReportErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: cloudtripwire-report-errors
+      AlarmDescription: CloudTripwire activity report Lambda failed. Check its CloudWatch logs and CloudTrail Event history.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{ Name: FunctionName, Value: !Ref ReportFunction }]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+Outputs:
+  SweepFunctionName:
+    Description: "Run the sweep now: aws lambda invoke --function-name cloudtripwire-sweep --cli-read-timeout 310 out.json"
+    Value: !Ref SweepFunction
+  StateTableName:
+    Description: DynamoDB table holding findings, the action log and alert markers.
+    Value: !Ref StateTable
+  AlertsTopicArn:
+    Description: SNS topic for email alerts and crash alarms.
+    Value: !Ref AlertsTopic
+  # CloudFormation can't create SecureString parameters, so you create them yourself.
+  # PowerShell; Read-Host keeps the secret out of shell history. AWS CLI v2 needed.
+  TelegramTokenSetup:
+    Description: Only with the telegram channel. Paste in PowerShell and type the bot token.
+    Value: !Sub >-
+      $t = (Read-Host 'Telegram bot token').Trim().Trim('"'); aws ssm put-parameter --type SecureString --overwrite --region ${AWS::Region} --name /cloudtripwire/telegram_bot_token --value=$t; Remove-Variable t
+  TelegramChatSetup:
+    Description: Only with the telegram channel. Paste in PowerShell and type the chat id.
+    Value: !Sub >-
+      $t = (Read-Host 'Telegram chat id').Trim().Trim('"'); aws ssm put-parameter --type SecureString --overwrite --region ${AWS::Region} --name /cloudtripwire/telegram_chat_id --value=$t; Remove-Variable t
+  SlackSetup:
+    Description: Only with the slack channel. Paste in PowerShell.
+    Value: !Sub >-
+      $t = (Read-Host 'Slack webhook URL').Trim().Trim('"'); aws ssm put-parameter --type SecureString --overwrite --region ${AWS::Region} --name /cloudtripwire/slack_webhook_url --value=$t; Remove-Variable t

@@ -1,12 +1,14 @@
 """Telegram / Slack / SNS senders + formatting.
 
-Secrets (bot token, chat id) are read from SSM at send time and never logged: the
-Telegram URL contains the token, so errors are logged by type and status code only.
+Secrets (bot token, chat id, Slack webhook URL) are read from SSM at send time and never
+logged: the Telegram URL contains the token and the Slack webhook URL is itself the secret,
+so errors are logged by type and status code only.
 """
 
 import json
 import logging
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from decimal import ROUND_HALF_UP, Decimal
@@ -28,6 +30,10 @@ DIGEST_MODE_LINE = "Mode: report only (the sweep never changes anything)"
 
 TELEGRAM_TOKEN_PARAM = "/cloudtripwire/telegram_bot_token"
 TELEGRAM_CHAT_PARAM = "/cloudtripwire/telegram_chat_id"
+SLACK_WEBHOOK_PARAM = "/cloudtripwire/slack_webhook_url"
+# Incoming webhook hosts (Slack and GovSlack), per
+# https://docs.slack.dev/messaging/sending-messages-using-incoming-webhooks/ (checked 2026-12-04).
+SLACK_WEBHOOK_HOSTS = ("hooks.slack.com", "hooks.slack-gov.com")
 PLACEHOLDER = "REPLACE_ME"  # value Terraform creates the SSM parameters with (terraform/ssm.tf)
 
 LABELS = {
@@ -93,12 +99,12 @@ def _log_failure(channel: str, error: Exception) -> None:
     # Only the type and status/code: str(error) can contain the Telegram URL (and token).
     detail: dict[str, object] = {"event": "notify_failed", "channel": channel}
     detail["error"] = type(error).__name__
-    if isinstance(error, TelegramNotConfigured):
+    if isinstance(error, (TelegramNotConfigured, SlackNotConfigured)):
         detail["reason"] = str(error)  # names the SSM parameter only, never a value
-    elif isinstance(error, TelegramError):
+    elif isinstance(error, (TelegramError, SlackError)):
         detail["status"] = error.status
         if error.description:
-            detail["description"] = error.description  # already scrubbed of the token
+            detail["description"] = error.description  # scrubbed / a fixed Slack error code
     elif isinstance(error, urllib.error.HTTPError):
         detail["status"] = error.code
     elif isinstance(error, ClientError):
@@ -165,6 +171,58 @@ def _telegram_description(source: bytes | urllib.error.HTTPError, token: str) ->
     return description[:200]
 
 
+class SlackNotConfigured(Exception):
+    """The webhook SSM parameter is a placeholder or not a Slack incoming webhook URL."""
+
+
+class SlackError(Exception):
+    """Slack refused a message. Carries only the status and Slack's short error code."""
+
+    def __init__(self, status: int, description: str):
+        super().__init__(f"Slack webhook error {status}")
+        self.status = status
+        self.description = description
+
+
+def _slack_escape(text: str) -> str:
+    # Slack treats &, < and > as control characters in message text.
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _slack_error_code(body: bytes) -> str:
+    """Slack's plain-text error (e.g. "no_service"), only if it looks like an error code."""
+    text = body.decode("utf-8", "replace").strip()
+    return text if text and len(text) <= 64 and text.replace("_", "").isalnum() else ""
+
+
+def _send_slack(message: str, ssm) -> None:
+    url = _secret(ssm, SLACK_WEBHOOK_PARAM).strip()
+    if url == PLACEHOLDER:
+        raise SlackNotConfigured(f"Slack not configured: {SLACK_WEBHOOK_PARAM} still {PLACEHOLDER}")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme != "https" or parts.hostname not in SLACK_WEBHOOK_HOSTS:
+        # Never post alerts (or log the value) anywhere but Slack's webhook hosts.
+        raise SlackNotConfigured(
+            f"Slack not configured: {SLACK_WEBHOOK_PARAM} is not a Slack incoming webhook URL"
+        )
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({"text": _slack_escape(message)}).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            resp.read()
+    except urllib.error.HTTPError as e:
+        try:
+            code = _slack_error_code(e.read())
+        except Exception:
+            code = ""
+        # `from None` drops the HTTPError (its URL is the secret webhook) from the traceback.
+        raise SlackError(e.code, code) from None
+
+
 def _sns_subject(subject: str) -> str:
     # SNS subjects: ASCII, no line breaks, at most 100 characters.
     ascii_only = subject.encode("ascii", "ignore").decode()
@@ -184,6 +242,8 @@ def send(message: str, subject: str, config: Config, ssm, sns) -> dict[str, bool
         try:
             if channel == "telegram":
                 _send_telegram(message, ssm)
+            elif channel == "slack":
+                _send_slack(message, ssm)
             elif channel == "email":
                 _send_email(message, subject, config, sns)
             else:

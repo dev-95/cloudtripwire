@@ -2,7 +2,7 @@
 
 Everything runs in your own AWS account, in the region you deploy to (the **home
 region**), plus two forwarding rules in us-east-1. Nothing leaves the account except
-the alerts you configure (Telegram, email). No SaaS, no telemetry.
+the alerts you configure (Telegram, Slack, email). No SaaS, no telemetry.
 
 ```
                          home region                                   every enabled region
@@ -16,6 +16,7 @@ the alerts you configure (Telegram, email). No SaaS, no telemetry.
                                      ▼
               DynamoDB cloudtripwire-state (findings, action log, alert markers)
               SSM /cloudtripwire/telegram_* ──► Telegram     SNS cloudtripwire-alerts ──► email
+              SSM /cloudtripwire/slack_webhook_url ──► Slack
 ```
 
 | Lambda | Trigger | Reads | Writes |
@@ -30,6 +31,11 @@ Rules per Lambda: [detectors.md](detectors.md), [ttl.md](ttl.md),
 
 ## What Terraform creates
 
+The one-click CloudFormation install ([cloudformation.md](cloudformation.md)) creates
+the same resources, except the SSM parameters: CloudFormation can't create SecureString
+parameters, so you create them from the stack's outputs. Its us-east-1 forwarding rules
+are a separate stack ([ADR 0003](decisions/0003-cloudformation-two-stacks.md)).
+
 - Three Lambdas (Python 3.12, 256 MB, 5-minute timeout) from one zip of `src/`, each
   with its own IAM role and a log group (30-day retention).
 - EventBridge: two schedules (sweep, TTL), two kill switch rules in the home region,
@@ -38,7 +44,8 @@ Rules per Lambda: [detectors.md](detectors.md), [ttl.md](ttl.md),
 - DynamoDB table `cloudtripwire-state` (on-demand, TTL attribute `expires_at`).
 - SNS topic `cloudtripwire-alerts` (plus your email subscription, if set).
 - SSM SecureString parameters `/cloudtripwire/telegram_bot_token` and
-  `/cloudtripwire/telegram_chat_id` (placeholders; you set the values).
+  `/cloudtripwire/telegram_chat_id` (with the `telegram` channel) and
+  `/cloudtripwire/slack_webhook_url` (with `slack`), as placeholders; you set the values.
 - CloudWatch alarms on each Lambda's `Errors` metric, sent to the SNS topic.
 - From v0.2: the `cloudtripwire-report` Lambda, the `cloudtripwire`
   EventBridge Scheduler schedule group and the role Scheduler uses to invoke the
@@ -72,11 +79,12 @@ layers, no `requests`. Clients are cached per region for the warm container.
 - **Per channel:** a failing alert channel is logged and doesn't block the others.
 - **Crashes** (bad config, DynamoDB unreachable) make the Lambda error, which trips its
   CloudWatch alarm. The alarm sends **email only** (SNS), so set `alert_email` even if
-  you use Telegram. Terraform warns if it's empty.
+  you use Telegram or Slack. Terraform warns if it's empty.
 
 ## Alerts
 
-- Telegram via the Bot API (`urllib.request`, 15 s timeout), email via SNS.
+- Telegram via the Bot API and Slack via an incoming webhook (`urllib.request`, 15 s
+  timeout), email via SNS.
 - One message per run, kept under 4,000 characters (Telegram's limit is 4,096); long
   lists end with "+N more", the footer is never cut.
 - Never in a message or log: full access key IDs (last 4 only), tokens, secrets. The

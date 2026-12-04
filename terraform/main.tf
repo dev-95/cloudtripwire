@@ -15,6 +15,9 @@ locals {
 
   ssm_prefix = "/cloudtripwire"
   telegram   = contains(var.channels, "telegram")
+  slack      = contains(var.channels, "slack")
+  # SSM parameter names notify.py reads; the kill switch and report roles get exactly these.
+  notify_secrets = ["telegram_bot_token", "telegram_chat_id", "slack_webhook_url"]
 
   # Kill switch: us-east-1 forwards Health (and its GuardDuty) events to the home bus.
   forward      = local.region != "us-east-1"

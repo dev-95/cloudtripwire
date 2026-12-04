@@ -3,11 +3,13 @@
 Usage: python scripts/check_iam.py [FILE ...]   (default: terraform/iam.tf)
 
 Reads IAM actions from Terraform `actions` / `not_actions` lists and from
-jsonencode/JSON `Action` / `NotAction` values, then rejects:
+jsonencode/JSON/CloudFormation YAML `Action` / `NotAction` values, then rejects:
   - Delete*, Terminate*, Release* actions (CloudTripwire stops, never deletes)
   - any wildcard: a bare "*", "<service>:*", or a partial one like "ec2:Describe*"
   - a statement on Resource "*" (or with not_resources / NotResource) using any action
     outside RESOURCE_STAR_ALLOWLIST, or using not_actions / NotAction at all
+  - an action outside any {...} statement (a block-style YAML statement), since the
+    Resource "*" check reads statements by their braces
 Also fails if a file has no actions at all, so a parsing miss can't pass silently.
 """
 
@@ -80,13 +82,8 @@ _RESOURCE_KEY = re.compile(
 )
 
 
-def statements(text: str) -> list[str]:
-    """The own text (nested blocks cut out) of every {...} block that lists actions.
-
-    That is an HCL `statement { }` or a JSON/jsonencode statement object; their
-    `condition { }` / `Condition: {}` children are cut out, so keys never leak upward.
-    Interpolations like "${local.x}" become harmless tiny blocks.
-    """
+def _blocks(text: str) -> tuple[list[str], str]:
+    """(own text of every {...} block that lists actions, text outside any block)."""
     text = _strip_comments(text)
     found, stack = [], [[]]  # stack of own-text buffers; [0] is top level
     for ch in text:
@@ -98,7 +95,32 @@ def statements(text: str) -> list[str]:
                 found.append(own)
         else:
             stack[-1].append(ch)
-    return found
+    return found, "".join(stack[0])
+
+
+def statements(text: str) -> list[str]:
+    """The own text (nested blocks cut out) of every {...} block that lists actions.
+
+    That is an HCL `statement { }`, a JSON/jsonencode statement object or a YAML flow
+    mapping; their `condition { }` / `Condition: {}` children are cut out, so keys never
+    leak upward. Interpolations like "${local.x}" become harmless tiny blocks.
+    """
+    return _blocks(text)[0]
+
+
+def unbraced_actions(text: str) -> list[str]:
+    """Actions listed outside any {...} statement, where the Resource "*" check can't see them.
+
+    In CloudFormation YAML a block-style statement has no braces, so statements must be
+    written as flow mappings. A trust policy's lone "sts:AssumeRole" is the one exception.
+    """
+    top = _blocks(text)[1]
+    return [
+        action
+        for _, value in _ACTION_KEY.findall(top)
+        for action in _STRING.findall(value)
+        if action != "sts:AssumeRole"
+    ]
 
 
 def star_violations(statement: str) -> list[str]:
@@ -127,6 +149,10 @@ def check_file(path: Path) -> list[str]:
         return [f"{path}: no IAM actions found (parser miss or wrong file?)"]
     errors = [
         f"{path}: {action!r}: {problem}" for action in actions for problem in violations(action)
+    ]
+    errors += [
+        f"{path}: {action!r}: outside a {{...}} statement (write it as a flow mapping)"
+        for action in unbraced_actions(text)
     ]
     return errors + [f"{path}: {p}" for s in statements(text) for p in star_violations(s)]
 

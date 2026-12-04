@@ -2,6 +2,7 @@
 .terraform/
 .terraform.lock.hcl
 .build/
+dist/
 deploy/
 *.zip
 .env

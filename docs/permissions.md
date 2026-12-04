@@ -1,7 +1,11 @@
 # Permissions
 
 Every IAM permission CloudTripwire uses, and why. This file must match
-[`terraform/iam.tf`](../terraform/iam.tf).
+[`terraform/iam.tf`](../terraform/iam.tf). The CloudFormation templates
+([`cloudformation/`](../cloudformation/), v0.2) grant exactly the same actions on the
+same resources; `tests/unit/test_cloudformation.py` fails if the action sets drift apart.
+One difference: CloudFormation installs need **CAPABILITY_NAMED_IAM**, because the roles
+keep their `cloudtripwire-*` names so they're easy to find and audit.
 
 Rules for every role:
 
@@ -39,7 +43,7 @@ Rules for every role:
 | Action | Resource | Why |
 |---|---|---|
 | `logs:CreateLogStream`, `logs:PutLogEvents` | `/aws/lambda/cloudtripwire-sweep` log group | Write its own logs. The group is created by Terraform (30-day retention), so `logs:CreateLogGroup` isn't granted. |
-| `ssm:GetParameter` | `parameter/cloudtripwire/*` | Read the Telegram bot token and chat id |
+| `ssm:GetParameter` | `parameter/cloudtripwire/*` | Read the Telegram bot token and chat id, and the Slack webhook URL |
 | `dynamodb:UpdateItem`, `dynamodb:Scan` | the `cloudtripwire-state` table | Record findings (upsert keeping `first_seen`), find open findings, mark them resolved. Exactly the calls the sweep makes. |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
 
@@ -100,7 +104,7 @@ How the conditions work (`terraform/iam.tf`):
 | Action | Resource | Why |
 |---|---|---|
 | `logs:CreateLogStream`, `logs:PutLogEvents` | `/aws/lambda/cloudtripwire-ttl` log group | Its own logs |
-| `ssm:GetParameter` | `parameter/cloudtripwire/*` | Telegram token and chat id |
+| `ssm:GetParameter` | `parameter/cloudtripwire/*` | Telegram token and chat id, Slack webhook URL |
 | `dynamodb:PutItem` | the `cloudtripwire-state` table | Action log and alert-once markers (`state.log_action`, `state.should_alert`). The only DynamoDB call it makes. |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
 
@@ -131,7 +135,7 @@ give; `GetAccessKeyLastUsed` returns it). Approved 2026-11-19.
 | Action | Resource | Why |
 |---|---|---|
 | `logs:CreateLogStream`, `logs:PutLogEvents` | `/aws/lambda/cloudtripwire-killswitch` log group | Its own logs |
-| `ssm:GetParameter` | exactly `parameter/cloudtripwire/telegram_bot_token` and `.../telegram_chat_id` | Telegram token and chat id |
+| `ssm:GetParameter` | exactly `parameter/cloudtripwire/telegram_bot_token`, `.../telegram_chat_id` and `.../slack_webhook_url` | Telegram token and chat id, Slack webhook URL (v0.2) |
 | `dynamodb:PutItem` | the `cloudtripwire-state` table | Action log with undo commands (`state.log_action`) |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
 
@@ -160,7 +164,7 @@ Invoked only by the report schedule. Read-only toward your resources.
 | Action | Resource | Why |
 |---|---|---|
 | `logs:CreateLogStream`, `logs:PutLogEvents` | `/aws/lambda/cloudtripwire-report` log group | Its own logs |
-| `ssm:GetParameter` | exactly `parameter/cloudtripwire/telegram_bot_token` and `.../telegram_chat_id` | Telegram token and chat id |
+| `ssm:GetParameter` | exactly `parameter/cloudtripwire/telegram_bot_token`, `.../telegram_chat_id` and `.../slack_webhook_url` | Telegram token and chat id, Slack webhook URL |
 | `dynamodb:PutItem` | the `cloudtripwire-state` table | Store the report in the action log (`state.log_report`) |
 | `sns:Publish` | the `cloudtripwire-alerts` topic | Email alerts |
 
@@ -177,7 +181,8 @@ not to scope `aws:SourceArn` to a schedule name).
 
 ## Kill switch forwarder role (`cloudtripwire-killswitch-forward`)
 
-Only created when you deploy outside us-east-1. Assumed by EventBridge
+Only created when you deploy outside us-east-1 (with CloudFormation, by the
+`cloudtripwire-forwarder` stack in us-east-1). Assumed by EventBridge
 (`events.amazonaws.com`, condition `aws:SourceAccount` = your account) for the two
 us-east-1 forwarding rules.
 
@@ -196,3 +201,17 @@ us-east-1 forwarding rules.
   `cloudtripwire-killswitch-health` and `cloudtripwire-killswitch-guardduty` invoke
   their Lambda through a resource-based permission (`lambda:InvokeFunction` for
   `events.amazonaws.com`, limited to that rule's ARN).
+
+## Maintainer-only: release role (`cloudtripwire-release`, `infra/release/`)
+
+Not part of an install; it lives in the maintainer's account. GitHub Actions
+(`release.yml`) assumes it through GitHub OIDC, so no AWS keys are stored in GitHub.
+Trust: `token.actions.githubusercontent.com`, `aud` = `sts.amazonaws.com`, `sub` =
+`repo:dev-95/cloudtripwire:ref:refs/tags/v*` (release tags of this repository only).
+
+| Action | Resource | Why |
+|---|---|---|
+| `s3:PutObject` | `releases/*` and `latest/*` in the 8 `cloudtripwire-artifacts-<region>` buckets | Upload the release zip and templates. No delete. |
+
+The buckets allow public `s3:GetObject` on `releases/*` and `latest/*` only (bucket
+policy; ACLs stay blocked), so CloudFormation in any account can read the code.
