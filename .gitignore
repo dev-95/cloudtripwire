@@ -1,4 +1,5 @@
 *.tfstate*
+*.tfplan
 .terraform/
 .terraform.lock.hcl
 .build/
