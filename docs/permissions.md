@@ -207,7 +207,10 @@ us-east-1 forwarding rules.
 Not part of an install; it lives in the maintainer's account. GitHub Actions
 (`release.yml`) assumes it through GitHub OIDC, so no AWS keys are stored in GitHub.
 Trust: `token.actions.githubusercontent.com`, `aud` = `sts.amazonaws.com`, `sub` =
-`repo:dev-95/cloudtripwire:ref:refs/tags/v*` (release tags of this repository only).
+`repo:dev-95/cloudtripwire:ref:refs/tags/v*` or the ID-based form GitHub actually sends
+for this repo, `repo:dev-95@<owner id>/cloudtripwire@<repo id>:ref:refs/tags/v*`
+(release tags of this repository only; the IDs also rule out a recreated repo with the
+same name).
 
 | Action | Resource | Why |
 |---|---|---|

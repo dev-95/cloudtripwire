@@ -33,6 +33,15 @@ variable "github_repo" {
   default     = "dev-95/cloudtripwire"
 }
 
+# GitHub's OIDC subject can name the repo with immutable IDs instead
+# (repo:<owner>@<owner_id>/<repo>@<repo_id>:...); this repo's tokens do (seen in
+# CloudTrail 2026-12-04). The IDs also stop a recreated repo with the same name matching.
+variable "github_repo_with_ids" {
+  description = "The repository as GitHub's ID-based OIDC subject names it: <owner>@<owner_id>/<repo>@<repo_id>."
+  type        = string
+  default     = "dev-95@115134720/cloudtripwire@1431444934"
+}
+
 # One provider per supported region (decided 2026-12-04; must match RELEASE_REGIONS in
 # release.yml and the README's one-click table). Terraform 1.5 can't for_each providers.
 provider "aws" {
@@ -162,11 +171,15 @@ data "aws_iam_policy_document" "release_assume" {
       variable = "token.actions.githubusercontent.com:aud"
       values   = ["sts.amazonaws.com"]
     }
-    # Only v* tag pushes of this repository (release.yml runs on those).
+    # Only v* tag pushes of this repository (release.yml runs on those), in either
+    # subject format GitHub uses.
     condition {
       test     = "StringLike"
       variable = "token.actions.githubusercontent.com:sub"
-      values   = ["repo:${var.github_repo}:ref:refs/tags/v*"]
+      values = [
+        "repo:${var.github_repo}:ref:refs/tags/v*",
+        "repo:${var.github_repo_with_ids}:ref:refs/tags/v*",
+      ]
     }
   }
 }
